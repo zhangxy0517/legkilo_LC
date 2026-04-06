@@ -1,0 +1,113 @@
+root_dir: /home/alex/others/unitree_ws/slam/Leg-KILO
+
+# Topics
+lidar_topic: /rslidar_points
+imu_topic: /imu
+kinematic_topic: /leg_sensor
+kinematic_type: go2_driver::msg::LegSensor
+
+
+# KI Options
+only_imu_use: true # True: use IMU from <sensor_msgs::Imu>, without kinematics
+                                          # False: use IMU and Kin. from <unitree_legged_msgs/HighState>
+redundancy: true # set true for legkilo dataset 
+                                     # (imu/kin publish freq is 500 hz but update freq is only 50 hz )
+dynamic_time_adjust_enable: false
+
+# Initialization
+init_time: 0.05
+gravity: 9.81                
+
+# Extrinsic (Transformation  from IMU coordinate  to Lidar coordinate)
+extrinsic_T: [0.171, 0.0, 0.0908]
+extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+# Lidar Common
+lidar_type: 4   # Velodyne: 1 Ouster: 2 Hesai: 3 Robosense: 4
+time_scale: 1e-9 # point sampling time scale relative to [sec]
+blind: 4.0
+filter_num: 3
+point_stamp_correct: true  # Set true for legkilo dataset
+                                                         # (lidar timestamp is the end time of scan)
+voxel_grid_resolution: 0.5
+
+# Voxel Map
+pub_plane_en: false
+max_layer: 2
+voxel_size: 0.5
+min_eigen_value: 0.01
+sigma_num: 3
+beam_err: 0.2
+dept_err: 0.04
+layer_init_num: [5, 5, 5, 5, 5]
+max_points_num: 50
+map_sliding_en: false
+half_map_size: 100
+sliding_thresh: 8
+
+# Kinematic/imu
+leg_offset_x: 0.1934
+leg_offset_y: 0.0465
+leg_calf_length: 0.213
+leg_thigh_length: 0.213
+leg_thigh_offset: 0.0465
+# contact_force_threshold_up: 40
+contact_force_threshold_up: 38.79
+contact_force_threshold_down: 60
+pub_joint_tf_enable: false
+
+satu_acc: 35
+satu_gyr: 30
+
+# Eskf cov/noise
+vel_process_cov: 20
+imu_acc_process_cov: 500
+imu_gyr_process_cov: 1000
+contact_process_cov: 20
+acc_bias_process_cov: 0.001
+gyr_bias_process_cov: 0.001
+kin_bias_process_cov: 0.001
+
+imu_acc_meas_noise: 0.01
+imu_acc_z_meas_noise: 0.1
+imu_gyr_meas_noise: 0.001
+kin_meas_noise: 0.1
+chd_meas_noise: 0.1
+contact_meas_noise: 0.001
+lidar_point_meas_ratio: 10
+
+# vis
+save_traj_enable: true
+save_pcd_enable: false
+pcd_frames_per_file: 100
+pcd_voxel_leaf_size: 0.1
+save_ply_enable: true
+ply_voxel_leaf_size: 0.1
+
+# 发布频率控制
+pub_cloud_skip_frames: 2            # 点云发布跳帧间隔（1=每帧发布，2=隔帧发布，建议2~5）
+pub_path_skip_frames: 3             # 路径发布跳帧间隔（1=每帧发布，建议2~5）
+
+# 性能监控
+log_timing_enable: false             # 是否启用每帧耗时明细日志（调试用，正常运行建议关闭）
+
+# Loop Closure
+loop_closure_enable: false           # 是否启用回环检测（默认关闭）
+keyframe_dist_thresh: 1.0            # 关键帧距离阈值 (m)
+keyframe_angle_thresh: 0.5           # 关键帧角度阈值 (rad)
+max_keyframes: 2000                  # 最大关键帧数量
+keyframe_cloud_voxel_size: 0.3       # 关键帧点云降采样分辨率 (m)，0表示不降采样（建议0.2~0.5）
+isc_ring_num: 60                     # ISC 极坐标环数
+isc_sector_num: 60                   # ISC 极坐标扇区数
+isc_max_range: 80.0                  # ISC 最大距离 (m)
+isc_dist_thresh: 0.3                 # ISC 相似度阈值（越小越严格）
+loop_skip_recent: 50                 # 跳过最近的帧数（避免近邻误检）
+loop_gicp_min_inliers: 100           # GICP 几何验证最小内点数
+loop_gicp_fitness_thresh: 0.3        # GICP fitness score 阈值
+loop_gicp_max_corr_dist: 2.0         # GICP 最大对应点距离 (m)
+loop_gicp_max_iterations: 50         # GICP 最大迭代次数
+loop_gicp_num_threads: 4             # GICP 线程数
+loop_gicp_ds_resolution: 0.5         # GICP 预处理降采样分辨率 (m)，必须>0（建议0.3~1.0）
+loop_thread_sleep_ms: 10             # 回环线程每次处理后休眠毫秒数（主动让出CPU，建议5~50）
+loop_max_queue_size: 5               # 回环关键帧队列最大长度（超出时丢弃最旧帧，建议3~10）
+loop_closure_verbose: false          # 回环终端提示详细模式（true=输出候选/成功/失败全部提示，false=仅输出成功提示）
