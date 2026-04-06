@@ -1,4 +1,4 @@
-root_dir: /home/alex/others/unitree_ws/slam/Leg-KILO
+root_dir: .  # 遗留字段，代码中未使用（实际路径由 CMake 宏 ROOT_DIR 自动设置）
 
 # Topics
 lidar_topic: /utlidar/cloud

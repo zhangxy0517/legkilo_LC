@@ -336,7 +336,9 @@ class PlySaver {
             transformed.points.resize(n);
 
             size_t local_nan_inf = 0;
+#ifdef _OPENMP
             #pragma omp parallel for reduction(+:local_nan_inf) schedule(static)
+#endif
             for (size_t i = 0; i < n; ++i) {
                 const auto& pt_in = kf.cloud_local->points[i];
                 auto& pt_out = transformed.points[i];

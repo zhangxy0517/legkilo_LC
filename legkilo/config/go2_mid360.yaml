@@ -1,4 +1,4 @@
-root_dir: /home/zxy/ROS_project/leg-kilo
+root_dir: .  # 遗留字段，代码中未使用（实际路径由 CMake 宏 ROOT_DIR 自动设置）
 
 # Topics
 lidar_topic: /livox/points  # 转换节点输出的 PointCloud2 话题

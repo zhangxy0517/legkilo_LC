@@ -10,7 +10,13 @@ add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions  -ggdb ")
+if(APPLE)
+  # macOS: Apple Clang 不支持 -ggdb 和 -pthread
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions -g")
+else()
+  # Linux: GCC 保持原有选项
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions -ggdb")
+endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 ${CMAKE_CXX_FLAGS} -Wall")
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS}")
 
@@ -68,6 +74,26 @@ else()
 endif()
 
 # OpenMP 条件查找：用于点云处理并行化加速
+# macOS: Apple Clang 不内置 OpenMP，需通过 Homebrew libomp 提供
+if(APPLE)
+  execute_process(COMMAND brew --prefix libomp
+    OUTPUT_VARIABLE HOMEBREW_LIBOMP_PREFIX
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE BREW_LIBOMP_RESULT)
+  if(BREW_LIBOMP_RESULT EQUAL 0 AND EXISTS "${HOMEBREW_LIBOMP_PREFIX}")
+    set(OpenMP_ROOT "${HOMEBREW_LIBOMP_PREFIX}")
+    # Apple Clang 需要显式指定 OpenMP 编译器和链接器标志
+    set(OpenMP_C_FLAGS "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
+    set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
+    set(OpenMP_C_LIB_NAMES "omp")
+    set(OpenMP_CXX_LIB_NAMES "omp")
+    set(OpenMP_omp_LIBRARY "${HOMEBREW_LIBOMP_PREFIX}/lib/libomp.dylib")
+    message(STATUS "Homebrew libomp found at: ${HOMEBREW_LIBOMP_PREFIX}")
+  else()
+    message(STATUS "Homebrew libomp not found, OpenMP will be disabled")
+  endif()
+endif()
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
   message(STATUS "OpenMP found, enabling parallel processing support")
