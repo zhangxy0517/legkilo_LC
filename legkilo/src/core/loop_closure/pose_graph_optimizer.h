@@ -2,6 +2,7 @@
 #define LEG_KILO_CORE_LOOP_CLOSURE_POSE_GRAPH_OPTIMIZER_H_
 
 #include <map>
+#include <optional>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -20,11 +21,19 @@
 
 namespace legkilo {
 
+/// @brief 位姿图优化噪声参数配置
+struct PoseGraphConfig {
+    double odom_trans_noise = 0.1;   ///< 里程计平移噪声 (m)
+    double odom_rot_noise = 0.05;    ///< 里程计旋转噪声 (rad)
+    double prior_trans_noise = 0.01; ///< 先验平移噪声 (m)
+    double prior_rot_noise = 0.01;   ///< 先验旋转噪声 (rad)
+};
+
 /// @brief 位姿图优化器
 /// 使用 GTSAM 的 ISAM2 增量优化器构建位姿图，支持里程计因子和回环因子
 class PoseGraphOptimizer {
    public:
-    PoseGraphOptimizer();
+    explicit PoseGraphOptimizer(const PoseGraphConfig& config = PoseGraphConfig{});
     ~PoseGraphOptimizer() = default;
 
     /// @brief 为第一个关键帧添加先验因子
@@ -35,11 +44,21 @@ class PoseGraphOptimizer {
     /// @brief 添加里程计因子（相邻关键帧之间）
     /// @param from_id 前一关键帧 ID
     /// @param to_id 当前关键帧 ID
-    /// @param from_pose 前一关键帧位姿
-    /// @param to_pose 当前关键帧位姿
+    /// @param from_pose 前一关键帧位姿（用于计算相对位姿）
+    /// @param to_pose 当前关键帧位姿（用于计算相对位姿）
+    /// @param initial_value 可选的 ISAM2 初始值，若指定则使用它代替 to_pose 作为 ISAM2 初始值
+    /// @param noise_scale 可选的噪声放松倍数，若指定则将里程计噪声 sigma 乘以该倍数（用于边界帧场景）
     void addOdomFactor(size_t from_id, size_t to_id,
                        const Eigen::Isometry3d& from_pose,
-                       const Eigen::Isometry3d& to_pose);
+                       const Eigen::Isometry3d& to_pose,
+                       std::optional<Eigen::Isometry3d> initial_value = std::nullopt,
+                       std::optional<double> noise_scale = std::nullopt);
+
+    /// @brief 确保指定 ID 的帧在 ISAM2 中有初始值（防御性保护）
+    /// @param id 帧 ID
+    /// @param pose 初始位姿
+    /// @return true 如果插入了新的初始值，false 如果已存在
+    bool ensureInitialValue(size_t id, const Eigen::Isometry3d& pose);
 
     /// @brief 添加回环因子
     /// @param from_id 回环帧1 ID
@@ -109,11 +128,8 @@ class PoseGraphOptimizer {
     /// 值为 -1 表示没有待移除的回环因子
     int64_t last_loop_factor_index_ = -1;
 
-    // 里程计噪声模型参数（固定值）
-    static constexpr double kOdomTransNoise = 0.1;   ///< 里程计平移噪声 (m)
-    static constexpr double kOdomRotNoise = 0.05;     ///< 里程计旋转噪声 (rad)
-    static constexpr double kPriorTransNoise = 0.01;  ///< 先验平移噪声 (m)
-    static constexpr double kPriorRotNoise = 0.01;    ///< 先验旋转噪声 (rad)
+    // 噪声模型参数（来自 PoseGraphConfig，运行时可配置）
+    PoseGraphConfig config_;
 };
 
 }  // namespace legkilo

@@ -25,6 +25,8 @@ struct Keyframe {
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();     ///< 世界坐标系下的位姿
     CloudPtr cloud_world = nullptr;                             ///< 降采样后的世界坐标系点云
     CloudPtr cloud_local = nullptr;                             ///< 降采样后的 IMU/body 局部坐标系点云
+    CloudPtr cloud_raw_local = nullptr;                         ///< 未降采样的原始 IMU/body 局部坐标系点云（可选，仅地形提取使用）
+    bool is_invalid = false;                                    ///< 标记因边界帧补偿失败而被判定为无效的关键帧，保存时跳过
 };
 
 /// @brief 关键帧管理器配置
@@ -48,12 +50,17 @@ class KeyframeManager {
     /// @param cloud_world 降采样后的世界坐标系点云
     /// @param cloud_local 降采样后的 IMU/body 局部坐标系点云，用于 ISC、GICP 和优化后 world 点云重建
     /// @param reject_reason 可选输出参数，当未被选为关键帧时记录拒绝原因
+    /// @param override_ref_pose 可选参数，当提供时使用该位姿替代 last_kf.pose 进行运动量计算
+    ///        用于边界帧场景：prev_kf 的位姿来自 ISAM2 优化，需要与对齐后的 pose 配对计算运动量
+    /// @param cloud_raw_local 可选参数，未降采样的原始 IMU/body 局部坐标系点云（仅地形提取使用）
     /// @return 如果被选为关键帧则返回关键帧 ID，否则返回 std::nullopt
     std::optional<size_t> tryAddKeyframe(double timestamp,
                                           const Eigen::Isometry3d& pose,
                                           const CloudPtr& cloud_world,
                                           const CloudPtr& cloud_local,
-                                          std::string* reject_reason = nullptr);
+                                          std::string* reject_reason = nullptr,
+                                          const Eigen::Isometry3d* override_ref_pose = nullptr,
+                                          const CloudPtr& cloud_raw_local = nullptr);
 
     /// @brief 按帧 ID 查询关键帧
     /// @param id 关键帧 ID
@@ -65,6 +72,11 @@ class KeyframeManager {
     /// @param new_pose 优化后的新位姿
     /// @return 是否更新成功
     bool updateKeyframePose(size_t id, const Eigen::Isometry3d& new_pose);
+
+    /// @brief 将指定关键帧标记为无效（因边界帧补偿失败）
+    /// @param id 关键帧 ID
+    /// @return 是否标记成功（帧存在则成功）
+    bool markKeyframeInvalid(size_t id);
 
     /// @brief 获取关键帧数量
     size_t size() const {
@@ -83,10 +95,10 @@ class KeyframeManager {
     /// @return 最近 N 帧关键帧的副本，如果不足 N 帧则返回所有可用关键帧
     std::vector<Keyframe> getRecentKeyframes(size_t n) const;
 
-    /// @brief 获取所有关键帧的深拷贝（仅含 id、timestamp、pose、cloud_local）
+    /// @brief 获取所有关键帧的深拷贝（仅含 id、timestamp、pose、cloud_local、cloud_raw_local）
     /// @note 用于析构时基于最终优化位姿重建全局点云和轨迹。
     ///       不拷贝 cloud_world（重建时会重新计算），以控制内存峰值。
-    ///       cloud_local 通过 make_shared 深拷贝，确保不修改原始数据。
+    ///       cloud_local / cloud_raw_local 通过 make_shared 深拷贝，确保不修改原始数据。
     /// @return 所有关键帧的轻量级副本
     std::vector<Keyframe> getAllKeyframes() const;
 
@@ -103,6 +115,12 @@ class KeyframeManager {
         size_t id;          ///< 最近邻关键帧 ID
         double distance;    ///< 与查询位置的欧氏距离 (m)
     };
+
+    /// @brief 对未被优化覆盖的新关键帧执行 delta 左乘补偿
+    /// @param from_id_exclusive 优化覆盖的最大关键帧 ID（不含），ID > from_id_exclusive 的关键帧将被补偿
+    /// @param delta 左乘修正量（new_pose = delta * old_pose）
+    /// @return 实际补偿的关键帧数量
+    size_t applyDeltaCorrection(size_t from_id_exclusive, const Eigen::Isometry3d& delta);
 
     /// @brief 搜索距离指定位置最近的历史关键帧（用于邻近轨迹回环检测）
     /// @param position 查询位置（世界坐标系）

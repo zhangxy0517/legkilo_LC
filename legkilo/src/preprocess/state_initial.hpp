@@ -1,6 +1,7 @@
 #ifndef LEG_KILO_STATE_INITIAL_HPP
 #define LEG_KILO_STATE_INITIAL_HPP
 
+#include <glog/logging.h>
 #include "common/sensor_types.hpp"
 #include "core/slam/eskf.h"
 
@@ -36,6 +37,11 @@ class StateInitialByImu : public StateInitial {
         Vec3D cur_gyr;
 
         if (b_first_frame_) {
+            // [C-02 Fix] 检查容器是否为空，防止 .front() 在空 deque 上产生 UB
+            if (measure.imus_.empty()) {
+                LOG(WARNING) << "[StateInitialByImu] IMU 数据为空，跳过本帧初始化";
+                return;
+            }
             b_first_frame_ = false;
             N = 1;
             const auto& imu_acc = measure.imus_.front()->linear_acceleration;
@@ -63,6 +69,13 @@ class StateInitialByImu : public StateInitial {
             N++;
         }
         acc_norm_ = mean_acc_.norm();
+        // [C-03 Fix] acc_norm_ 接近零时重力方向无意义，拒绝初始化以防 NaN 污染整个 ESKF 状态链
+        constexpr double kMinAccNorm = 0.1;  // 0.1 m/s² 下限，低于此值视为传感器故障
+        if (acc_norm_ < kMinAccNorm) {
+            LOG(ERROR) << "[StateInitial] 加速度均值范数过小 (" << acc_norm_
+                       << " m/s²)，无法可靠估计重力方向，放弃本次初始化";
+            return;
+        }
         eskf.state().grav_ = -mean_acc_ / acc_norm_ * G_m_s2_;
         eskf.state().bw_ = mean_gyr_;
         eskf.state().rot_ = Mat3D::Identity();
@@ -81,6 +94,11 @@ class StateInitialByKinImu : public StateInitial {
         Vec3D cur_gyr;
 
         if (b_first_frame_) {
+            // [C-02 Fix] 检查容器是否为空，防止 .front() 在空 deque 上产生 UB
+            if (measure.kin_imus_.empty()) {
+                LOG(WARNING) << "[StateInitialByKinImu] KinImu 数据为空，跳过本帧初始化";
+                return;
+            }
             b_first_frame_ = false;
             N = 1;
             const auto& imu_acc = measure.kin_imus_.front().acc_;
@@ -108,6 +126,13 @@ class StateInitialByKinImu : public StateInitial {
             N++;
         }
         acc_norm_ = mean_acc_.norm();
+        // [C-03 Fix] acc_norm_ 接近零时重力方向无意义，拒绝初始化以防 NaN 污染整个 ESKF 状态链
+        constexpr double kMinAccNorm = 0.1;  // 0.1 m/s² 下限，低于此值视为传感器故障
+        if (acc_norm_ < kMinAccNorm) {
+            LOG(ERROR) << "[StateInitial] 加速度均值范数过小 (" << acc_norm_
+                       << " m/s²)，无法可靠估计重力方向，放弃本次初始化";
+            return;
+        }
         eskf.state().grav_ = -mean_acc_ / acc_norm_ * G_m_s2_;
         eskf.state().bw_ = mean_gyr_;
         eskf.state().rot_ = Mat3D::Identity();

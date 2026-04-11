@@ -10,13 +10,7 @@ add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(APPLE)
-  # macOS: Apple Clang 不支持 -ggdb 和 -pthread
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions -g")
-else()
-  # Linux: GCC 保持原有选项
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions -ggdb")
-endif()
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions  -ggdb ")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 ${CMAKE_CXX_FLAGS} -Wall")
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS}")
 
@@ -74,26 +68,6 @@ else()
 endif()
 
 # OpenMP 条件查找：用于点云处理并行化加速
-# macOS: Apple Clang 不内置 OpenMP，需通过 Homebrew libomp 提供
-if(APPLE)
-  execute_process(COMMAND brew --prefix libomp
-    OUTPUT_VARIABLE HOMEBREW_LIBOMP_PREFIX
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE BREW_LIBOMP_RESULT)
-  if(BREW_LIBOMP_RESULT EQUAL 0 AND EXISTS "${HOMEBREW_LIBOMP_PREFIX}")
-    set(OpenMP_ROOT "${HOMEBREW_LIBOMP_PREFIX}")
-    # Apple Clang 需要显式指定 OpenMP 编译器和链接器标志
-    set(OpenMP_C_FLAGS "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
-    set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
-    set(OpenMP_C_LIB_NAMES "omp")
-    set(OpenMP_CXX_LIB_NAMES "omp")
-    set(OpenMP_omp_LIBRARY "${HOMEBREW_LIBOMP_PREFIX}/lib/libomp.dylib")
-    message(STATUS "Homebrew libomp found at: ${HOMEBREW_LIBOMP_PREFIX}")
-  else()
-    message(STATUS "Homebrew libomp not found, OpenMP will be disabled")
-  endif()
-endif()
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
   message(STATUS "OpenMP found, enabling parallel processing support")
@@ -148,6 +122,14 @@ set(SOURCES
     src/core/loop_closure/loop_gicp_verifier.cc
     src/core/loop_closure/pose_graph_optimizer.cc
     src/core/loop_closure/loop_closure_handler.cc
+
+    # Terrain extraction modules (from terrain_extractor-main)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/preprocessing.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/ground_segmentation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/normal_estimator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/feature_computer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/terrain_classifier.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/elevation_grid.cpp
 )
 
 add_library(${PROJECT_NAME} ${SOURCES})
@@ -161,6 +143,8 @@ target_include_directories(${PROJECT_NAME}
     ${PCL_INCLUDE_DIRS}
     ${yaml-cpp_INCLUDE_DIRS}
     ${Glog_INCLUDE_DIRS}
+    # Terrain extractor headers
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/include
 )
 if(GTSAM_FOUND)
   target_include_directories(${PROJECT_NAME} PUBLIC ${GTSAM_INCLUDE_DIR})
@@ -170,6 +154,10 @@ target_link_libraries(${PROJECT_NAME}
     ${PCL_COMMON_LIBRARIES}
     ${PCL_IO_LIBRARIES}
     ${PCL_FILTERS_LIBRARIES}
+    ${PCL_SEGMENTATION_LIBRARIES}
+    ${PCL_FEATURES_LIBRARIES}
+    ${PCL_KDTREE_LIBRARIES}
+    ${PCL_SEARCH_LIBRARIES}
     yaml-cpp
     glog
     gflags
@@ -225,6 +213,62 @@ if(BUILD_TESTING)
     target_include_directories(test_loop_closure_safety PRIVATE ${GTSAM_INCLUDE_DIR})
     target_link_libraries(test_loop_closure_safety ${PROJECT_NAME})
   endif()
+
+  # 边界关键帧位姿恢复与暂缓因子机制测试
+  ament_add_gtest(test_boundary_keyframe test/test_boundary_keyframe.cc)
+  target_include_directories(test_boundary_keyframe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${EIGEN3_INCLUDE_DIRS}
+    ${Glog_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_boundary_keyframe
+    glog
+    gflags
+  )
+  if(GTSAM_FOUND)
+    target_include_directories(test_boundary_keyframe PRIVATE ${GTSAM_INCLUDE_DIR})
+    target_link_libraries(test_boundary_keyframe ${PROJECT_NAME})
+  endif()
+
+  # 异常关键帧位姿检测工具测试
+  ament_add_gtest(test_keyframe_outlier_filter test/test_keyframe_outlier_filter.cc)
+  target_include_directories(test_keyframe_outlier_filter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${EIGEN3_INCLUDE_DIRS}
+    ${Glog_INCLUDE_DIRS}
+    ${PCL_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_keyframe_outlier_filter
+    glog
+    gflags
+  )
+
+  # ISC 搜索优化测试
+  ament_add_gtest(test_isc_search_optimization test/test_isc_search_optimization.cc)
+  target_include_directories(test_isc_search_optimization PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${EIGEN3_INCLUDE_DIRS}
+    ${Glog_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_isc_search_optimization
+    ${PROJECT_NAME}
+    glog
+    gflags
+  )
+
+  # 边界帧优雅降级测试
+  ament_add_gtest(test_boundary_frame_degradation test/test_boundary_frame_degradation.cc)
+  target_include_directories(test_boundary_frame_degradation PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${EIGEN3_INCLUDE_DIRS}
+    ${Glog_INCLUDE_DIRS}
+    ${PCL_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_boundary_frame_degradation
+    ${PROJECT_NAME}
+    glog
+    gflags
+  )
 endif()
 
 ament_package()

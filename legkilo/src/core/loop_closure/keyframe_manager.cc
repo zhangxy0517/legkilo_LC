@@ -25,7 +25,9 @@ std::optional<size_t> KeyframeManager::tryAddKeyframe(double timestamp,
                                                        const Eigen::Isometry3d& pose,
                                                        const CloudPtr& cloud_world,
                                                        const CloudPtr& cloud_local,
-                                                       std::string* reject_reason) {
+                                                       std::string* reject_reason,
+                                                       const Eigen::Isometry3d* override_ref_pose,
+                                                       const CloudPtr& cloud_raw_local) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     // 第一帧始终作为关键帧
     if (!has_first_keyframe_) {
@@ -35,6 +37,7 @@ std::optional<size_t> KeyframeManager::tryAddKeyframe(double timestamp,
         kf.pose = pose;
         kf.cloud_world = downsampleKeyframeCloud(cloud_world);
         kf.cloud_local = downsampleKeyframeCloud(cloud_local);
+        kf.cloud_raw_local = cloud_raw_local;  // 可选：未降采样的原始点云（仅地形提取使用）
 
         keyframes_.push_back(kf);
         // 注意：利用关键帧 ID 单调递增 + deque 连续存储的特性，
@@ -46,9 +49,12 @@ std::optional<size_t> KeyframeManager::tryAddKeyframe(double timestamp,
     }
 
     // 与上一关键帧比较距离和角度
+    // 当提供 override_ref_pose 时，使用该位姿替代 last_kf.pose 进行运动量计算
+    // 用于边界帧场景：prev_kf 的 ISAM2 优化位姿与对齐后的 pose 配对计算运动量
     const Keyframe& last_kf = keyframes_.back();
-    double dist = computeDistance(last_kf.pose, pose);
-    double angle = computeAngle(last_kf.pose, pose);
+    const Eigen::Isometry3d& ref_pose = override_ref_pose ? *override_ref_pose : last_kf.pose;
+    double dist = computeDistance(ref_pose, pose);
+    double angle = computeAngle(ref_pose, pose);
 
     if (dist < config_.keyframe_dist_thresh && angle < config_.keyframe_angle_thresh) {
         if (reject_reason) {
@@ -69,6 +75,7 @@ std::optional<size_t> KeyframeManager::tryAddKeyframe(double timestamp,
     kf.pose = pose;
     kf.cloud_world = downsampleKeyframeCloud(cloud_world);
     kf.cloud_local = downsampleKeyframeCloud(cloud_local);
+    kf.cloud_raw_local = cloud_raw_local;  // 可选：未降采样的原始点云（仅地形提取使用）
 
     keyframes_.push_back(kf);
 
@@ -177,6 +184,34 @@ bool KeyframeManager::updateKeyframePose(size_t id, const Eigen::Isometry3d& new
     return false;
 }
 
+bool KeyframeManager::markKeyframeInvalid(size_t id) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+
+    // O(1) 定位关键帧
+    Keyframe* kf_ptr = nullptr;
+    if (!keyframes_.empty()) {
+        size_t front_id = keyframes_.front().id;
+        if (id >= front_id) {
+            size_t offset = id - front_id;
+            if (offset < keyframes_.size() && keyframes_[offset].id == id) {
+                kf_ptr = &keyframes_[offset];
+            }
+        }
+    }
+    // 回退线性搜索（防御性）
+    if (!kf_ptr) {
+        for (auto& k : keyframes_) {
+            if (k.id == id) { kf_ptr = &k; break; }
+        }
+    }
+    if (kf_ptr) {
+        kf_ptr->is_invalid = true;
+        LOG(WARNING) << "[KeyframeManager] 关键帧 ID=" << id << " 已标记为无效（边界帧补偿失败）";
+        return true;
+    }
+    LOG(WARNING) << "[KeyframeManager] 标记无效失败，未找到关键帧 ID=" << id;
+    return false;
+}
 
 double KeyframeManager::computeDistance(const Eigen::Isometry3d& p1, const Eigen::Isometry3d& p2) {
     return (p1.translation() - p2.translation()).norm();
@@ -237,9 +272,14 @@ std::vector<Keyframe> KeyframeManager::getAllKeyframes() const {
         copy.id = kf.id;
         copy.timestamp = kf.timestamp;
         copy.pose = kf.pose;
+        copy.is_invalid = kf.is_invalid;
         // 深拷贝 cloud_local，确保不修改原始数据
         if (kf.cloud_local && !kf.cloud_local->empty()) {
             copy.cloud_local = std::make_shared<PointCloudType>(*kf.cloud_local);
+        }
+        // 深拷贝 cloud_raw_local（可选，仅地形提取使用）
+        if (kf.cloud_raw_local && !kf.cloud_raw_local->empty()) {
+            copy.cloud_raw_local = std::make_shared<PointCloudType>(*kf.cloud_raw_local);
         }
         // 不拷贝 cloud_world，重建时会重新计算
         copy.cloud_world = nullptr;
@@ -253,6 +293,8 @@ std::vector<Eigen::Vector3d> KeyframeManager::getAllKeyframePositions() const {
     std::vector<Eigen::Vector3d> positions;
     positions.reserve(keyframes_.size());
     for (const auto& kf : keyframes_) {
+        // 跳过已被标记为无效的帧，避免可视化中出现异常位置的标记点
+        if (kf.is_invalid) continue;
         positions.push_back(kf.pose.translation());
     }
     return positions;
@@ -263,9 +305,62 @@ std::vector<std::pair<size_t, Eigen::Vector3d>> KeyframeManager::getAllKeyframeI
     std::vector<std::pair<size_t, Eigen::Vector3d>> result;
     result.reserve(keyframes_.size());
     for (const auto& kf : keyframes_) {
+        // 跳过已被标记为无效的帧，避免可视化中出现异常位置的标记点
+        if (kf.is_invalid) continue;
         result.emplace_back(kf.id, kf.pose.translation());
     }
     return result;
+}
+
+size_t KeyframeManager::applyDeltaCorrection(size_t from_id_exclusive, const Eigen::Isometry3d& delta) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+
+    size_t corrected_count = 0;
+    for (auto& kf : keyframes_) {
+        if (kf.id <= from_id_exclusive) {
+            continue;  // 跳过已被优化覆盖的关键帧
+        }
+
+        // 左乘 delta 修正位姿
+        Eigen::Isometry3d new_pose = delta * kf.pose;
+        kf.pose = new_pose;
+
+        // 使用修正后的位姿重新变换 cloud_world（复用 updateKeyframePose 中的逻辑）
+        if (kf.cloud_local && !kf.cloud_local->empty()) {
+            if (!kf.cloud_world) {
+                kf.cloud_world = std::make_shared<PointCloudType>();
+            }
+            kf.cloud_world->clear();
+            kf.cloud_world->points.resize(kf.cloud_local->points.size());
+
+            Eigen::Matrix3d rot = new_pose.rotation();
+            Eigen::Vector3d trans = new_pose.translation();
+
+            for (size_t i = 0; i < kf.cloud_local->points.size(); ++i) {
+                const auto& pt_in = kf.cloud_local->points[i];
+                auto& pt_out = kf.cloud_world->points[i];
+
+                Eigen::Vector3d p(pt_in.x, pt_in.y, pt_in.z);
+                Eigen::Vector3d p_out = rot * p + trans;
+                pt_out.x = static_cast<float>(p_out.x());
+                pt_out.y = static_cast<float>(p_out.y());
+                pt_out.z = static_cast<float>(p_out.z());
+                pt_out.intensity = pt_in.intensity;
+                pt_out.curvature = pt_in.curvature;
+
+                // 变换法向量
+                Eigen::Vector3d n(pt_in.normal_x, pt_in.normal_y, pt_in.normal_z);
+                Eigen::Vector3d n_out = rot * n;
+                pt_out.normal_x = static_cast<float>(n_out.x());
+                pt_out.normal_y = static_cast<float>(n_out.y());
+                pt_out.normal_z = static_cast<float>(n_out.z());
+            }
+        }
+
+        corrected_count++;
+    }
+
+    return corrected_count;
 }
 
 std::optional<KeyframeManager::NearestKeyframeResult> KeyframeManager::findNearestKeyframe(
@@ -292,6 +387,11 @@ std::optional<KeyframeManager::NearestKeyframeResult> KeyframeManager::findNeare
 
         // 跳过已在去重集合中的帧
         if (skip_ids.count(kf.id) > 0) {
+            continue;
+        }
+
+        // 跳过已被标记为无效的帧（边界帧补偿失败）
+        if (kf.is_invalid) {
             continue;
         }
 

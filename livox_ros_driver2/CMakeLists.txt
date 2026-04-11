@@ -258,15 +258,9 @@ else(ROS_EDITION STREQUAL "ROS2")
   endif()
 
   ## Livox LiDAR SDK（可选，仅驱动节点需要）
-  # 跨平台查找：CMake 会自动匹配 .so（Linux）或 .dylib（macOS）
-  find_library(LIVOX_LIDAR_SDK_LIBRARY
-    NAMES livox_lidar_sdk_shared
-    PATHS /usr/local/lib /opt/homebrew/lib
-  )
+  find_library(LIVOX_LIDAR_SDK_LIBRARY liblivox_lidar_sdk_shared.so /usr/local/lib)
   find_path(LIVOX_LIDAR_SDK_INCLUDE_DIR
-    NAMES "livox_lidar_api.h" "livox_lidar_def.h"
-    PATHS /usr/local/include /opt/homebrew/include
-  )
+    NAMES "livox_lidar_api.h" "livox_lidar_def.h")
 
   if(LIVOX_LIDAR_SDK_LIBRARY AND LIVOX_LIDAR_SDK_INCLUDE_DIR)
     message(STATUS "Livox LiDAR SDK found, building driver node.")

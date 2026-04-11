@@ -180,7 +180,14 @@ class VoxelOctoTree {
 
 class VoxelMapManager {
    public:
-    VoxelMapManager() = default;
+    // [H-02 Fix] 删除隐式默认构造函数。原来的 `= default` 不初始化 extR_ 和 extT_，
+    // 使用默认构造的实例调用 BuildVoxelMap 会以垃圾外参变换点云产生错误地图。
+    // 强制调用者必须通过带参构造函数传入有效配置。
+    VoxelMapManager() = delete;
+
+    // [H-04 Fix] 禁用拷贝构造和拷贝赋值，防止 voxel_map_ 中裸指针被浅拷贝导致双重释放。
+    VoxelMapManager(const VoxelMapManager&) = delete;
+    VoxelMapManager& operator=(const VoxelMapManager&) = delete;
     VoxelMapConfig config_setting_;
     int current_frame_id_ = 0;
     // Note: In ROS2, publishers are handled differently - using shared_ptr
@@ -216,7 +223,14 @@ class VoxelMapManager {
         feats_undistort_.reset(new PointCloudType());
         feats_down_body_.reset(new PointCloudType());
         feats_down_world_.reset(new PointCloudType());
+        extR_ = Eigen::Matrix3d::Identity();
+        extT_ = Eigen::Vector3d::Zero();
+        position_last_ = Eigen::Vector3d::Zero();
     };
+
+    // [H-04 Fix] 声明析构函数，确保析构时通过 clearMap() 释放所有 VoxelOctoTree 堆内存。
+    // 不声明析构函数时编译器生成的析构函数不会调用 clearMap()，导致内存泄漏。
+    ~VoxelMapManager() { clearMap(); }
 
     void BuildVoxelMap(const Eigen::Matrix3d rot, const Eigen::Matrix3d rot_cov, const Eigen::Matrix3d pos_cov);
     // V3F RGBFromVoxel(const V3D &input_point);

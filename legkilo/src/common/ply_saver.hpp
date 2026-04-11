@@ -22,6 +22,7 @@
 #include <Eigen/Core>
 
 #include "common/pcl_types.h"
+#include "common/keyframe_outlier_filter.hpp"
 #include "core/loop_closure/keyframe_manager.h"
 
 namespace legkilo {
@@ -44,9 +45,10 @@ class PlySaver {
 
     /**
      * @param voxel_leaf_size 最终保存前的体素降采样叶片大小，<=0 则使用默认值 0.1
+     * @param keyframe_cloud_voxel_size 关键帧点云降采样分辨率（用于分辨率摘要计算），<=0 表示不降采样
      */
-    explicit PlySaver(double voxel_leaf_size = 0.1)
-        : voxel_leaf_size_(voxel_leaf_size) {
+    explicit PlySaver(double voxel_leaf_size = 0.1, double keyframe_cloud_voxel_size = 0.0)
+        : voxel_leaf_size_(voxel_leaf_size), keyframe_cloud_voxel_size_(keyframe_cloud_voxel_size) {
         if (voxel_leaf_size_ <= 0.0) voxel_leaf_size_ = 0.1;
         initOutputDir();
         global_map_.reset(new PointCloudType);
@@ -81,6 +83,18 @@ class PlySaver {
     void setKeyframeCallback(std::function<std::vector<Keyframe>()> cb) {
         std::lock_guard<std::mutex> lk(mutex_);
         get_all_keyframes_cb_ = std::move(cb);
+        use_keyframe_rebuild_ = true;
+    }
+
+    /**
+     * @brief 设置异常帧过滤参数
+     * @param enable 是否启用异常帧过滤
+     * @param dist_thresh 异常检测距离阈值 (m)
+     */
+    void setOutlierFilterParams(bool enable, double dist_thresh) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        outlier_filter_enable_ = enable;
+        outlier_dist_thresh_ = dist_thresh;
     }
 
     /**
@@ -294,6 +308,8 @@ class PlySaver {
         } else {
             LOG(INFO) << "Saved complete scene PLY: " << filepath
                       << ", points: " << cloud_ds.size();
+            LOG(INFO) << "\033[33m[PlySaver] 保存模式: 逐帧累积，有效分辨率: "
+                      << voxel_leaf_size_ << "m（建议启用回环检测以获得更高分辨率）\033[0m";
         }
 
         // 释放内存
@@ -315,15 +331,43 @@ class PlySaver {
             return;
         }
 
-        LOG(INFO) << "[PlySaver] 开始基于关键帧最终位姿逐帧重建，关键帧总数: " << keyframes.size();
+        // 异常帧检测
+        std::unordered_set<size_t> outlier_ids;
+        if (outlier_filter_enable_) {
+            outlier_ids = detectOutlierKeyframes(keyframes, outlier_dist_thresh_);
+        }
+
+        // 统计 is_invalid 标记的帧
+        size_t invalid_count = 0;
+        for (const auto& kf : keyframes) {
+            if (kf.is_invalid) {
+                ++invalid_count;
+            }
+        }
+
+        LOG(INFO) << "[PlySaver] 开始基于关键帧最终位姿逐帧重建，关键帧总数: " << keyframes.size()
+                  << (invalid_count > 0 ? " (无效帧: " + std::to_string(invalid_count) + ")" : "")
+                  << (outlier_ids.empty() ? "" : " (异常帧: " + std::to_string(outlier_ids.size()) + ")");
         auto t_start = std::chrono::steady_clock::now();
 
         CloudPtr rebuilt_map(new PointCloudType);
         size_t nan_inf_count = 0;
         size_t total_points = 0;
+        size_t skipped_outliers = 0;
         bool has_valid_cloud = false;
 
+        size_t skipped_invalid = 0;
         for (const auto& kf : keyframes) {
+            // 跳过无效帧（边界帧补偿失败）
+            if (kf.is_invalid) {
+                ++skipped_invalid;
+                continue;
+            }
+            // 跳过异常帧（outlier_filter 检测）
+            if (!outlier_ids.empty() && outlier_ids.count(kf.id)) {
+                ++skipped_outliers;
+                continue;
+            }
             if (!kf.cloud_local || kf.cloud_local->empty()) continue;
             has_valid_cloud = true;
 
@@ -336,9 +380,7 @@ class PlySaver {
             transformed.points.resize(n);
 
             size_t local_nan_inf = 0;
-#ifdef _OPENMP
             #pragma omp parallel for reduction(+:local_nan_inf) schedule(static)
-#endif
             for (size_t i = 0; i < n; ++i) {
                 const auto& pt_in = kf.cloud_local->points[i];
                 auto& pt_out = transformed.points[i];
@@ -406,16 +448,26 @@ class PlySaver {
         auto t_end = std::chrono::steady_clock::now();
         double elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
 
+        // 计算有效分辨率：取关键帧降采样和PLY降采样中的较大值
+        const double effective_resolution = (keyframe_cloud_voxel_size_ > 0.0)
+            ? std::max(keyframe_cloud_voxel_size_, voxel_leaf_size_)
+            : voxel_leaf_size_;
+
         if (ret != 0) {
             LOG(WARNING) << "[PlySaver] 基于关键帧重建的 PLY 保存失败: " << filepath;
         } else {
             LOG(INFO) << "\033[32m[PlySaver] 基于关键帧最终位姿重建完成:\033[0m"
                       << "\n  关键帧总数: " << keyframes.size()
+                      << "\n  无效帧(is_invalid): " << skipped_invalid
+                      << "\n  异常帧(outlier_filter): " << skipped_outliers
+                      << "\n  实际使用帧: " << (keyframes.size() - skipped_invalid - skipped_outliers)
                       << "\n  重建耗时: " << std::fixed << std::setprecision(2) << elapsed_sec << " s"
                       << "\n  累积点数: " << total_points
                       << "\n  降采样后点数: " << cloud_ds.size()
                       << "\n  NaN/Inf 过滤点数: " << nan_inf_count
                       << "\n  保存路径: " << filepath;
+            LOG(INFO) << "\033[32m[PlySaver] 保存模式: 关键帧重建，有效分辨率: "
+                      << effective_resolution << "m\033[0m";
         }
 
         // 释放内存
@@ -425,11 +477,17 @@ class PlySaver {
    private:
     std::string output_dir_;
     double voxel_leaf_size_ = 0.1;
+    double keyframe_cloud_voxel_size_ = 0.0;  // 关键帧点云降采样分辨率（用于分辨率摘要）
+    bool use_keyframe_rebuild_ = false;       // 标记当前保存模式（关键帧重建 vs 逐帧累积）
     size_t total_frames_ = 0;
     CloudPtr global_map_;  // 全局地图缓冲区，累积所有帧
 
     // 关键帧回调函数（回环检测启用时设置）
     std::function<std::vector<Keyframe>()> get_all_keyframes_cb_;
+
+    // 异常帧过滤参数
+    bool outlier_filter_enable_ = false;
+    double outlier_dist_thresh_ = 2.5;  ///< 默认阈值 (m)
 
     // 线程相关
     std::thread worker_;

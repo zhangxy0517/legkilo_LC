@@ -1,0 +1,110 @@
+# Traversable Terrain Extractor Parameters
+# All parameters for the terrain extraction pipeline
+
+terrain_extractor:
+  ros__parameters:
+    # ========== General ==========
+    map_frame_id: "map"
+    default_save_directory: "/home/joker/nav_ws/src/terrain_extractor/traversable_terrain_extractor/maps"
+    input_cloud_topic: "/lio_sam/mapping/cloud_registered"
+    input_odom_topic: "/lio_sam/mapping/odometry"
+
+    # ========== Preprocessing ==========
+    preprocessing:
+      voxel_size: 0.1          # Voxel grid leaf size (m)
+      min_distance: 0.5        # Min horizontal distance from sensor (m)
+      max_distance: 200.0       # Max horizontal distance from sensor (m)
+      # Z filter is relative to sensor height (from odometry):
+      #   abs_z_min = sensor_z - z_offset_below
+      #   abs_z_max = sensor_z + z_offset_above
+      z_offset_below: 1.0      # Keep points this far BELOW sensor (m), covers floors/stairs
+      z_offset_above: 1.0      # Keep points this far ABOVE sensor (m), filters ceiling clutter
+      sor_mean_k: 10           # SOR: number of neighbors for mean distance
+      sor_std_thresh: 1.0      # SOR: standard deviation multiplier
+      enable_sor: true         # Enable statistical outlier removal
+      debug_mode: true         # Print per-step point counts (set false when not debugging)
+
+    # ========== Ground Segmentation ==========
+    ground_segmentation:
+      method: "patchwork"      # "patchwork" or "ransac"
+
+      # RANSAC parameters
+      ransac_distance_threshold: 0.15
+      ransac_max_iterations: 200
+      ransac_normal_z_min: 0.85   # cos(~32°) — min z-component of plane normal
+
+      # Patchwork parameters (tuned for sparse Livox Mid-360 single frames)
+      pw_num_rings: 2             # 4→2: fewer rings = more pts per patch
+      pw_num_sectors: 8           # 16→8: fewer sectors = more pts per patch
+      pw_max_range: 200.0         # Match max_distance
+      pw_min_range: 0.5           # Min range (m)
+      pw_uprightness_thresh: 0.5  # 0.7→0.5: more lenient for sparse data
+      pw_elevation_thresh: 0.5    # Max distance from fitted plane (m)
+      pw_flatness_thresh: 0.1     # 0.02→0.1: relaxed for sparse/noisy patches
+      pw_min_points_per_patch: 3  # 5→3: allow sparser patches
+
+    # ========== Normal Estimation ==========
+    normal_estimation:
+      search_radius: 0.5          # 0.3→0.5: larger radius for sparse Livox single-frame clouds
+      omp_num_threads: 4          # OpenMP threads
+
+    # ========== Feature Computation ==========
+    feature_computation:
+      grid_resolution: 0.5        # 0.3→0.5: larger cells, more pts per cell for sparse Livox frames
+      min_points_per_cell: 1      # 2→1: allow sparse single-frame cells
+      debug_mode: true            # Print normal_z distribution + feature stats
+
+      # Stair detection
+      stair_min_step_height: 0.10 # Min step height (m)
+      stair_max_step_height: 0.25 # Max step height (m)
+      stair_min_steps: 2          # Min steps to classify as stairs
+      stair_search_length: 3.0    # Search distance along gradient (m)
+
+      # Ramp detection
+      ramp_min_length: 1.5        # Min ramp length (m)
+      ramp_min_slope_deg: 5.0     # Min slope for ramp (°)
+      ramp_max_slope_deg: 25.0    # Max slope for ramp (°)
+      ramp_slope_consistency: 5.0 # Max slope variation within ramp (°)
+
+    # ========== Terrain Classification ==========
+    terrain_classification:
+      # Ground thresholds
+      ground_max_slope_deg: 40.0
+      ground_max_roughness: 0.5
+      ground_max_height_var: 0.4
+      ground_max_curvature: 2.0
+
+      # Stair slope range
+      stair_min_slope_deg: 20.0
+      stair_max_slope_deg: 50.0
+
+      # Ramp slope range
+      ramp_min_slope_deg: 5.0
+      ramp_max_slope_deg: 25.0
+
+      # Traversability
+      max_traversable_slope_deg: 30.0
+      stairs_traversable: true
+      ramps_traversable: true
+
+      # Minimum observations for final classification
+      # Must match feature_computation.min_points_per_cell, otherwise
+      # cells with features get classified as UNKNOWN
+      min_observations: 1
+
+      # Debug: per-frame cell statistics + rejection breakdown
+      debug_mode: true         # set false when not debugging
+
+    # ========== Map Accumulator ==========
+    map_accumulator:
+      voxel_size: 0.15            # Accumulation voxel size (m)
+      sliding_window_radius: 80.0 # Prune radius around robot (m)
+      max_points: 5000000         # Hard limit on voxel count
+      ema_alpha: 0.3              # EMA smoothing for feature updates
+      min_observations: 1         # Min observations for confirmed class (match min_points_per_cell)
+
+    # ========== Occupancy Grid Projection ==========
+    occupancy_grid:
+      resolution: 0.2             # 2D grid resolution (m)
+      range: 100.0                # Half-width of grid (m)
+      robot_centric: false        # Center grid on robot position

@@ -6,7 +6,7 @@ namespace legkilo {
 
 #ifdef HAS_GTSAM
 
-PoseGraphOptimizer::PoseGraphOptimizer() {
+PoseGraphOptimizer::PoseGraphOptimizer(const PoseGraphConfig& config) : config_(config) {
     gtsam::ISAM2Params params;
     params.relinearizeThreshold = 0.1;
     params.relinearizeSkip = 1;
@@ -18,8 +18,8 @@ void PoseGraphOptimizer::addPriorFactor(size_t id, const Eigen::Isometry3d& pose
 
     // 先验噪声模型
     auto noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(6) << kPriorRotNoise, kPriorRotNoise, kPriorRotNoise,
-                              kPriorTransNoise, kPriorTransNoise, kPriorTransNoise).finished());
+        (gtsam::Vector(6) << config_.prior_rot_noise, config_.prior_rot_noise, config_.prior_rot_noise,
+                              config_.prior_trans_noise, config_.prior_trans_noise, config_.prior_trans_noise).finished());
 
     graph_.addPrior(gtsam::Symbol('x', id), gtsam_pose, noise);
     initial_values_.insert(gtsam::Symbol('x', id), gtsam_pose);
@@ -30,24 +30,48 @@ void PoseGraphOptimizer::addPriorFactor(size_t id, const Eigen::Isometry3d& pose
 
 void PoseGraphOptimizer::addOdomFactor(size_t from_id, size_t to_id,
                                         const Eigen::Isometry3d& from_pose,
-                                        const Eigen::Isometry3d& to_pose) {
+                                        const Eigen::Isometry3d& to_pose,
+                                        std::optional<Eigen::Isometry3d> initial_value,
+                                        std::optional<double> noise_scale) {
+    // 【防御性检查】from_id 是否已存在于 ISAM2 中
+    gtsam::Symbol from_sym('x', from_id);
+    if (!initial_values_.exists(from_sym) && !current_estimates_.exists(from_sym)) {
+        LOG(ERROR) << "[PoseGraphOptimizer] from_id=" << from_id
+                   << " 在 ISAM2 中不存在！尝试补救插入初始值";
+        initial_values_.insert(from_sym, toGtsamPose(from_pose));
+    }
+
     // 计算相对变换
     Eigen::Isometry3d relative_pose = from_pose.inverse() * to_pose;
     gtsam::Pose3 gtsam_relative = toGtsamPose(relative_pose);
 
-    // 里程计噪声模型
+    // 里程计噪声模型（支持可选的放松倍数）
+    double scale = noise_scale.value_or(1.0);
     auto noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(6) << kOdomRotNoise, kOdomRotNoise, kOdomRotNoise,
-                              kOdomTransNoise, kOdomTransNoise, kOdomTransNoise).finished());
+        (gtsam::Vector(6) << config_.odom_rot_noise * scale, config_.odom_rot_noise * scale, config_.odom_rot_noise * scale,
+                              config_.odom_trans_noise * scale, config_.odom_trans_noise * scale, config_.odom_trans_noise * scale).finished());
 
     graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
         gtsam::Symbol('x', from_id), gtsam::Symbol('x', to_id), gtsam_relative, noise));
 
     // 添加初始值（如果尚未存在）
+    // 若调用方指定了 initial_value，则使用它代替 to_pose 作为 ISAM2 初始值
+    // 这在暂缓因子 flush 场景下很重要：相对位姿在旧坐标系中计算，但初始值需要在新坐标系中
     gtsam::Symbol sym('x', to_id);
     if (!initial_values_.exists(sym) && !current_estimates_.exists(sym)) {
-        initial_values_.insert(sym, toGtsamPose(to_pose));
+        const Eigen::Isometry3d& init_pose = initial_value.has_value() ? initial_value.value() : to_pose;
+        initial_values_.insert(sym, toGtsamPose(init_pose));
     }
+}
+
+bool PoseGraphOptimizer::ensureInitialValue(size_t id, const Eigen::Isometry3d& pose) {
+    gtsam::Symbol sym('x', id);
+    if (!initial_values_.exists(sym) && !current_estimates_.exists(sym)) {
+        initial_values_.insert(sym, toGtsamPose(pose));
+        LOG(WARNING) << "[PoseGraphOptimizer] ensureInitialValue: 为缺失的 x" << id << " 插入初始值";
+        return true;
+    }
+    return false;
 }
 
 void PoseGraphOptimizer::addLoopFactor(size_t from_id, size_t to_id,
@@ -123,6 +147,20 @@ std::map<size_t, Eigen::Isometry3d> PoseGraphOptimizer::optimize() {
 
     } catch (const std::exception& e) {
         LOG(ERROR) << "[PoseGraphOptimizer] 优化失败: " << e.what();
+        // 【关键修复】优化失败时必须清理 graph_ 和 initial_values_，
+        // 避免残留数据导致下次 optimize() 时 ISAM2::update() 尝试重复插入已存在的 key。
+        // 场景：isam2_->update() 成功注入了部分 key 到 ISAM2 内部，
+        //       但后续的 calculateEstimate() 或第二次 update() 失败，
+        //       此时 graph_ 和 initial_values_ 未被清理，下次 optimize() 会重复注入。
+        total_factor_count_ += graph_.size();
+        graph_.resize(0);
+        initial_values_.clear();
+        // 尝试重新获取 current_estimates_ 以保持与 ISAM2 内部状态一致
+        try {
+            current_estimates_ = isam2_->calculateEstimate();
+        } catch (...) {
+            LOG(ERROR) << "[PoseGraphOptimizer] 优化失败后重新获取估计也失败，ISAM2 状态可能不一致";
+        }
     }
 
     return optimized_poses;
@@ -255,7 +293,7 @@ gtsam::SharedNoiseModel PoseGraphOptimizer::toNoiseModel(const Eigen::Matrix<dou
 #else  // !HAS_GTSAM
 
 // 无 GTSAM 时的空实现
-PoseGraphOptimizer::PoseGraphOptimizer() {
+PoseGraphOptimizer::PoseGraphOptimizer(const PoseGraphConfig& /*config*/) {
     LOG(WARNING) << "[PoseGraphOptimizer] GTSAM 未安装，位姿图优化不可用";
 }
 
@@ -263,7 +301,11 @@ void PoseGraphOptimizer::addPriorFactor(size_t /*id*/, const Eigen::Isometry3d& 
 
 void PoseGraphOptimizer::addOdomFactor(size_t /*from_id*/, size_t /*to_id*/,
                                         const Eigen::Isometry3d& /*from_pose*/,
-                                        const Eigen::Isometry3d& /*to_pose*/) {}
+                                        const Eigen::Isometry3d& /*to_pose*/,
+                                        std::optional<Eigen::Isometry3d> /*initial_value*/,
+                                        std::optional<double> /*noise_scale*/) {}
+
+bool PoseGraphOptimizer::ensureInitialValue(size_t /*id*/, const Eigen::Isometry3d& /*pose*/) { return false; }
 
 void PoseGraphOptimizer::addLoopFactor(size_t /*from_id*/, size_t /*to_id*/,
                                         const Eigen::Isometry3d& /*T_from_to*/,

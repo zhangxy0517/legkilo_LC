@@ -78,7 +78,15 @@ class AsyncIOWorker {
 
             // 在锁外执行任务
             if (task) {
-                task();
+                // [C-04 Fix] 捕获任务中的所有异常（如磁盘满、权限不足等文件系统错误），
+                // 避免单次 I/O 失败导致工作线程异常终止，后续任务全部积压无处理。
+                try {
+                    task();
+                } catch (const std::exception& e) {
+                    LOG(ERROR) << "[AsyncIOWorker] I/O 任务执行失败: " << e.what();
+                } catch (...) {
+                    LOG(ERROR) << "[AsyncIOWorker] I/O 任务执行失败（未知异常）";
+                }
                 processed_count_++;
             }
         }

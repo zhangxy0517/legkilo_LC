@@ -9,6 +9,7 @@
 
 #include "common/eigen_types.hpp"
 #include "common/ply_saver.hpp"
+#include "common/terrain_ply_saver.hpp"
 #include "common/pcl_types.h"
 #include "common/sensor_types.hpp"
 #include "common/trajectory_saver.hpp"
@@ -117,11 +118,12 @@ class RosInterface : public rclcpp::Node {
     std::unique_ptr<KILO> kilo_;
     std::unique_ptr<TrajectorySaver> traj_saver_;
     std::unique_ptr<PlySaver> ply_saver_;
+    std::unique_ptr<TerrainPlySaver> terrain_ply_saver_;
     std::unique_ptr<AsyncIOWorker> async_io_worker_;  // 异步 I/O 工作线程
 
 #ifdef HAS_GTSAM
     std::unique_ptr<LoopClosureHandler> loop_closure_handler_;
-    bool loop_closure_enable_ = false;
+    bool loop_closure_enable_ = true;
     // 前端回环推送预筛选：避免每帧都执行点云深拷贝和队列推送
     Eigen::Isometry3d last_loop_push_pose_ = Eigen::Isometry3d::Identity();
     bool has_loop_push_pose_ = false;

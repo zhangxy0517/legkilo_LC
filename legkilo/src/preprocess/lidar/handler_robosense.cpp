@@ -1,6 +1,7 @@
 #include "preprocess.h"
 #include <pcl/common/common.h>
 #include "parameters.h"
+#include <glog/logging.h>
 
 void Preprocess::robosense_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &msg,
                                      int i_sub_cloud, int num_sub_cloud, double & start_time, double & end_time)
@@ -46,14 +47,20 @@ void Preprocess::robosense_handler(const sensor_msgs::msg::PointCloud2::UniquePt
     }
 
     int points_per_sub = plsize / num_sub_cloud;
+    // [C-01 Fix] 当点云点数少于子云数量时 points_per_sub == 0，
+    // 会导致 end_idx == 0，进而 points[end_idx - 1] == points[-1] 产生 UB。
+    // 提前检查并退出，避免整数下溢越界访问。
+    if (points_per_sub == 0) {
+        LOG(WARNING) << "[RobosenseHandler] plsize (" << plsize << ") < num_sub_cloud ("
+                     << num_sub_cloud << ")，跳过当前子云 " << i_sub_cloud;
+        return;
+    }
     int start_idx = i_sub_cloud * points_per_sub;
     int end_idx = (i_sub_cloud + 1) * points_per_sub;
     if (i_sub_cloud == num_sub_cloud - 1) end_idx = plsize;
 
     if (start_idx >= plsize) return;
 
-    // Fix: Ensure we use the correct timestamp even if start_idx/end_idx are slightly off or if we iterate.
-    // However, original logic uses points[start_idx] and points[end_idx-1].
     start_time = pl_orig.points[start_idx].timestamp;
     end_time = pl_orig.points[end_idx - 1].timestamp;
 

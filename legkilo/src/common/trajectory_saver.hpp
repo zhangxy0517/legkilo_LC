@@ -18,6 +18,7 @@
 #include <Eigen/Geometry>
 
 #include "common/eigen_types.hpp"
+#include "common/keyframe_outlier_filter.hpp"
 #include "core/loop_closure/keyframe_manager.h"
 
 namespace legkilo {
@@ -55,6 +56,17 @@ class TrajectorySaver {
     void setKeyframeCallback(std::function<std::vector<Keyframe>()> cb) {
         std::lock_guard<std::mutex> lk(mutex_);
         get_all_keyframes_cb_ = std::move(cb);
+    }
+
+    /**
+     * @brief 设置异常帧过滤参数
+     * @param enable 是否启用异常帧过滤
+     * @param dist_thresh 异常检测距离阈值 (m)
+     */
+    void setOutlierFilterParams(bool enable, double dist_thresh) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        outlier_filter_enable_ = enable;
+        outlier_dist_thresh_ = dist_thresh;
     }
 
     // Write one TUM line. Rotation is body->world.
@@ -146,6 +158,10 @@ class TrajectorySaver {
     // 关键帧回调函数（回环检测启用时设置）
     std::function<std::vector<Keyframe>()> get_all_keyframes_cb_;
 
+    // 异常帧过滤参数
+    bool outlier_filter_enable_ = false;
+    double outlier_dist_thresh_ = 2.5;  ///< 默认阈值 (m)
+
     // 轨迹缓存：用于回环修正后重写文件
     struct TrajEntry {
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -173,6 +189,20 @@ class TrajectorySaver {
                       return a.timestamp < b.timestamp;
                   });
 
+        // 异常帧检测
+        std::unordered_set<size_t> outlier_ids;
+        if (outlier_filter_enable_) {
+            outlier_ids = detectOutlierKeyframes(keyframes, outlier_dist_thresh_);
+        }
+
+        // 统计 is_invalid 标记的帧
+        size_t invalid_count = 0;
+        for (const auto& kf : keyframes) {
+            if (kf.is_invalid) {
+                ++invalid_count;
+            }
+        }
+
         // 重写轨迹文件
         if (ofs_.is_open()) {
             ofs_.close();
@@ -183,18 +213,31 @@ class TrajectorySaver {
             return;
         }
 
+        size_t written_count = 0;
         for (const auto& kf : keyframes) {
+            // 跳过无效帧（边界帧补偿失败）
+            if (kf.is_invalid) {
+                continue;
+            }
+            // 跳过异常帧（outlier_filter 检测）
+            if (!outlier_ids.empty() && outlier_ids.count(kf.id)) {
+                continue;
+            }
             Eigen::Quaterniond q(kf.pose.rotation());
             Eigen::Vector3d pos = kf.pose.translation();
             ofs_ << std::fixed << std::setprecision(9)
                  << kf.timestamp << " "
                  << pos.x() << " " << pos.y() << " " << pos.z() << " "
                  << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << "\n";
+            ++written_count;
         }
         ofs_.flush();
 
         LOG(INFO) << "\033[32m[TrajectorySaver] 基于关键帧最终位姿重写轨迹完成:\033[0m"
-                  << "\n  关键帧数量: " << keyframes.size()
+                  << "\n  关键帧总数: " << keyframes.size()
+                  << "\n  无效帧(is_invalid): " << invalid_count
+                  << "\n  异常帧(outlier_filter): " << outlier_ids.size()
+                  << "\n  实际写入帧: " << written_count
                   << "\n  保存路径: " << filepath_;
     }
 };

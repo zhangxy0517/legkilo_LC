@@ -4,6 +4,7 @@
 #include <string>
 
 #include <unistd.h>
+#include <execinfo.h>
 #include <rclcpp/rclcpp.hpp>
 
 #include "common/glog_utils.hpp"
@@ -11,6 +12,16 @@
 #include "interface/ros2/ros_interface.h"
 
 DEFINE_string(config_file, "config/leg_fusion.yaml", "Path to the YAML file");
+
+void segfaultHandler(int sig) {
+    fprintf(stderr, "\n=== SEGFAULT (signal %d) ===\n", sig);
+    void* array[50];
+    int size = backtrace(array, 50);
+    fprintf(stderr, "Backtrace (%d frames):\n", size);
+    backtrace_symbols_fd(array, size, STDERR_FILENO);
+    fprintf(stderr, "=== END BACKTRACE ===\n");
+    _exit(1);
+}
 
 void sigHandle(int sig) {
     legkilo::options::FLAG_EXIT.store(true);
@@ -34,6 +45,8 @@ int main(int argc, char** argv) {
     char** argv_filtered = argv_vec.data();
 
     signal(SIGINT, sigHandle);
+    signal(SIGSEGV, segfaultHandler);
+    signal(SIGABRT, segfaultHandler);
 
     // Pass filtered arguments to Logging (which calls gflags parser)
     std::unique_ptr<legkilo::Logging> logging(new legkilo::Logging(argc_filtered, argv_filtered, "logs"));
