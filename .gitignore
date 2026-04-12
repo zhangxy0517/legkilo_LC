@@ -84,3 +84,4 @@ result/
 *.bag
 *.db3
 *.log
+/.codebuddy
