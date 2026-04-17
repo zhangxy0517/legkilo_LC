@@ -102,7 +102,8 @@ isc_sector_num: 60                   # ISC 极坐标扇区数
 isc_max_range: 80.0                  # ISC 最大距离 (m)
 isc_dist_thresh: 0.3                 # ISC 相似度阈值（越小越严格）
 loop_skip_recent: 50                 # 跳过最近的帧数（避免近邻误检）
-loop_gicp_min_inliers: 100           # GICP 几何验证最小内点数
+loop_gicp_min_inliers: 100           # GICP 几何验证最小内点数（验证通过阈值）
+loop_gicp_min_registration_points: 100  # GICP 尝试配准的最低有效点数（与 min_inliers 解耦）
 loop_gicp_fitness_thresh: 0.3        # GICP fitness score 阈值
 loop_gicp_max_corr_dist: 2.0         # GICP 最大对应点距离 (m)
 loop_gicp_max_iterations: 50         # GICP 最大迭代次数

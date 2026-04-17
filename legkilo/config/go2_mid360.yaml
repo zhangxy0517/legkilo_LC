@@ -20,6 +20,11 @@ gravity: 9.81
 extrinsic_T: [0, 0, 0]
 extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
+# Global Extrinsic (仅在保存轨迹和点云时施加，用于 Z 轴对齐)
+# 默认为单位矩阵，不改变现有行为；配置后使输出的轨迹、全局PLY和地形PLY的Z轴与重力方向对齐
+global_extrinsic_R: [0.979862, 0, 0.199676, 0, 1, 0, -0.199676, 0, 0.979862]  # 行优先 3×3 旋转矩阵
+global_extrinsic_T: [0, 0, 0]                       # 3×1 平移向量
+
 # Lidar Common
 lidar_type: 6   # Velodyne: 1 Ouster: 2 Hesai: 3 Robosense: 4 UTLidar: 5 Livox: 6
 time_scale: 1.0  # 转换节点已将 offset_time 从纳秒转为秒
@@ -74,9 +79,6 @@ lidar_point_meas_ratio: 10
 
 # vis
 save_traj_enable: true
-save_pcd_enable: false
-pcd_frames_per_file: 100
-pcd_voxel_leaf_size: 0.15
 save_ply_enable: true
 ply_voxel_leaf_size: 0.15
 
@@ -95,7 +97,7 @@ max_keyframes: 10000                 # 最大关键帧数量
 keyframe_cloud_voxel_size: 0.2      # 关键帧点云降采样分辨率 (m)，0表示不降采样（建议0.2~0.5）
 isc_ring_num: 20                    # ISC 极坐标环数（MID360 适配降低分辨率）
 isc_sector_num: 60                  # ISC 极坐标扇区数
-isc_max_range: 10.0                 # ISC 最大距离 (m)
+isc_max_range: 15.0                 # ISC 最大距离 (m)
 isc_dist_thresh: 0.15                # ISC 相似度阈值（越小越严格）
 loop_skip_recent: 40                # 跳过最近的帧数（避免近邻误检）
 isc_height_weight: 0.7              # ISC 高度通道权重（0.0~1.0，强度权重=1-此值）
@@ -104,47 +106,110 @@ isc_accumulate_frames: 5            # ISC 多帧累积帧数（1=单帧模式，
 isc_candidate_top_k: 10              # ISC 粗筛阶段保留的 Top-K 候选数（范围 5~50，越大召回率越高但越慢）
 isc_coarse_thresh_ratio: 2.0         # ISC 粗筛宽松阈值倍率（粗筛阈值 = dist_thresh × 此值，范围 1.0~5.0）
 isc_num_threads: 4                   # ISC 粗筛阶段 OpenMP 并行线程数（建议与 GICP 线程数一致）
-loop_gicp_min_inliers: 800          # GICP 几何验证最小内点数
+loop_gicp_min_inliers: 500          # GICP 几何验证最小内点数（验证通过阈值）
+loop_gicp_min_registration_points: 300  # GICP 尝试配准的最低有效点数（与 min_inliers 解耦，降采样后点数不足 min_inliers 但超过此值仍尝试配准）
 loop_gicp_fitness_thresh: 0.15       # GICP fitness score 阈值
-loop_gicp_max_corr_dist: 0.1        # GICP 最大对应点距离 (m)
-loop_gicp_max_iterations: 50        # GICP 最大迭代次数
+loop_gicp_max_corr_dist: 0.3         # GICP 最大对应点距离 (m)，室外场景建议0.3~0.5，过小容易收敛到局部最优
+loop_gicp_min_overlap_ratio: 0.4    # GICP 最小重叠率阈值（inliers/降采样后source点数，范围(0,1]，默认0.5，越大越严格）
+loop_gicp_max_iterations: 30        # GICP 最大迭代次数
 loop_gicp_num_threads: 4            # GICP 线程数
 loop_gicp_ds_resolution: 0.2        # GICP 预处理降采样分辨率 (m)，必须>0（建议0.3~1.0）
+loop_gicp_dense_enable: true        # GICP Sparse-to-Dense 模式开关（true=合并候选帧前后N帧点云为稠密target，提高配准内点数）
+loop_gicp_dense_nearby_frames: 4    # GICP Dense 模式候选帧前后各取的邻近帧数（范围1~10，默认3）
+
 loop_thread_sleep_ms: 10            # 回环线程每次处理后休眠毫秒数（主动让出CPU，建议5~50）
 loop_max_queue_size: 5              # 回环关键帧队列最大长度（超出时丢弃最旧帧，建议3~10）
 loop_closure_verbose: true         # 回环终端提示详细模式（true=输出候选/成功/失败全部提示，false=仅输出成功提示）
 loop_closure_debug: false           # 回环调试模式（true=GICP验证通过后跳过位姿图优化，不修正位姿，仅输出日志）
-loop_max_correction_dist: 2.5       # 回环位姿修正量上限 (m)，超过此值拒绝应用修正（默认5.0，室内建议3~10）
-loop_candidate_max_dist: 5.0        # 候选帧与当前帧空间距离阈值 (m)，超过此值拒绝候选（默认=loop_max_correction_dist*2.0）
+loop_max_correction_dist: 10.0       # 回环预检查阈值 (m)，预估修正量超过此值×1.2 时拒绝添加回环因子（默认5.0，室内建议3~10）
+loop_candidate_max_dist: 15.0        # 候选帧与当前帧空间距离阈值 (m)，超过此值拒绝候选（默认=loop_max_correction_dist*2.0）
 loop_cooldown_frames: 20             # 连续回环冷却帧数，成功应用回环后跳过 N 帧的候选检索（0=禁用，建议=loop_skip_recent/2）
 loop_rebuild_keyframe_num: 20       # 回环修正后用于地图重建的关键帧数量（默认5，范围1~20）
 proximity_loop_enable: true        # 邻近轨迹回环检测开关（默认关闭，启用后在ISC未找到候选时自动搜索空间邻近的历史关键帧）
-proximity_search_radius: 5.0       # 邻近搜索半径 (m)，-1.0表示使用loop_max_correction_dist（建议1.0~5.0）
-proximity_max_correction_dist: 10.0 # 邻近回环位姿修正量上限 (m)，-1.0表示使用loop_max_correction_dist（邻近回环用于修正长程漂移，建议设为ISC安全阀的2~5倍，如5.0~15.0）
-proximity_candidate_max_dist: -1.0  # 邻近回环候选帧空间距离阈值 (m)，-1.0表示使用proximity_search_radius（通常无需单独配置）
+proximity_search_radius: 10.0       # 邻近搜索半径 (m)，-1.0表示使用loop_max_correction_dist（建议1.0~5.0）
+proximity_max_correction_dist: 15.0  # 邻近回环预检查阈值 (m)，-1.0表示使用loop_max_correction_dist（邻近回环用于修正长程漂移，建议设为ISC预检查阈值的1~3倍，如5.0~15.0）
 outlier_filter_enable: true          # 保存时异常关键帧过滤开关（默认true，检测并剔除回环优化后位姿异常偏移的帧）
 outlier_dist_multiplier: 2.0        # 异常检测距离倍数（阈值=keyframe_dist_thresh*此值，默认5.0，必须>1.0）
 boundary_fail_multiplier: 2.0       # 边界帧补偿失败阈值倍数（阈值=keyframe_dist_thresh×此值，当前=0.5×4.0=2.0m，推荐范围2.0~8.0，越小越严格，超过则标记为无效帧）
+odom_error_multiplier: 5          # 非边界帧严重异常阈值倍数（阈值=keyframe_dist_thresh×此值，默认5.0，必须>1.0，超过则标记无效帧或强制接纳）
+max_consecutive_skip: 2             # 连续跳过触发强制接纳的阈值（默认3，当非边界帧里程计因子连续被拒绝达此次数时强制接纳，使用放松噪声模型）
+max_skip_frames: 3                  # 跨帧因子跳过帧数硬上限（默认5，超过此值无条件强制接纳当前帧，防止永久停止添加关键帧）
+loop_pg_fallback_noise_sigmas: [0.05, 0.05, 0.05, 0.1, 0.1, 0.1]  # 信息矩阵异常时的回退噪声模型 sigma [rot_x, rot_y, rot_z, trans_x, trans_y, trans_z]
+consistency_ratio_thresh: 0.3        # GICP 一致性校验比率阈值（T_trans_norm / spatial_distance，低于此值拒绝配准结果，防止 GICP 收敛到零平移局部最优）
+min_dist_for_consistency_check: 1.0  # 帧间空间距离低于此值时跳过一致性校验 (m)，两帧非常近时 T 接近单位矩阵是合理的
+loop_max_yaw_deviation: 40.0         # GICP 配准结果与初始猜测的最大 yaw 偏差 (°)，超过此值拒绝回环（范围[5,180]，默认30，检测 GICP 收敛到错误局部最优）
 
 # ========== 地形提取（可选功能，程序退出时从全局点云提取地形并保存 PLY） ==========
-terrain_extract_enable: false        # 是否启用地形提取（默认关闭）
+terrain_extract_enable: true       # 是否启用地形提取（默认关闭）
 terrain_extract:
+  # ===== 模式选择 =====
+  terrain_extract_mode: "offline"    # "online"=实时处理, "offline"=退出时处理, "both"=同时启用
+
+  # ===== 新版 Pipeline 开关 =====
+  use_new_pipeline: true             # true=使用新版 pipeline（Patchwork++ + ElevationMap + Traversability）
+  debug_mode: true                   # 调试模式（发布可视化话题）
+  loop_closure_topic: "/legkilo/loop_closure_notify"  # 回环修正通知话题
+  loop_correction_threshold: 0.5     # 回环修正幅度阈值 (m)
+
+  # ===== 预处理 =====
   voxel_size: 0.1                    # 预处理体素降采样分辨率 (m)
   enable_sor: true                   # 是否启用统计离群点移除
   sor_mean_k: 10                     # SOR 邻域点数
   sor_std_thresh: 1.0                # SOR 标准差倍数
-  ground_seg_method: "patchwork"     # 地面分割方法: "patchwork" 或 "ransac"
-  pw_num_rings: 2                    # Patchwork 环数
-  pw_num_sectors: 8                  # Patchwork 扇区数
-  pw_max_range: 200.0                # Patchwork 最大范围 (m)
-  pw_uprightness_thresh: 0.5         # Patchwork 法向量 z 分量阈值
-  pw_elevation_thresh: 0.5           # Patchwork 高程阈值 (m)
-  pw_flatness_thresh: 0.1            # Patchwork 平坦度阈值
-  pw_min_points_per_patch: 3         # Patchwork 每个 patch 最少点数
+
+  # ===== 地面分割 =====
+  ground_seg_method: "patchwork_pp"  # 地面分割方法: "patchwork_pp"(推荐) / "patchwork"(旧版) / "ransac"
+  pw_num_rings: 2                    # 旧版 Patchwork 环数
+  pw_num_sectors: 8                  # 旧版 Patchwork 扇区数
+  pw_max_range: 200.0                # 旧版 Patchwork 最大范围 (m)
+  pw_uprightness_thresh: 0.5         # 旧版 Patchwork 法向量 z 分量阈值
+  pw_elevation_thresh: 0.5           # 旧版 Patchwork 高程阈值 (m)
+  pw_flatness_thresh: 0.1            # 旧版 Patchwork 平坦度阈值
+  pw_min_points_per_patch: 3         # 旧版 Patchwork 每个 patch 最少点数
+
+  # Patchwork++ 参数
+  pp_sensor_height: 0.3             # 传感器高度 (m)，Go2 约 0.3m
+  pp_enable_RNR: true               # 反射噪声去除
+  pp_enable_RVPF: true              # 区域垂直平面拟合
+  pp_enable_TGR: true               # 时间地面恢复
+  pp_max_range: 80.0                # 地面估计最大范围 (m)
+  pp_min_range: 0.5                 # 地面估计最小范围 (m)
+
+  # ===== 多帧累积 =====
+  accumulate_frames: 5               # 累积帧数（1=单帧模式）
+  accumulate_voxel_size: 0.05        # 累积后体素降采样尺寸 (m)
+
+  # ===== 高程图 =====
+  elevation_map_size: 20.0           # 地图边长 (m)
+  elevation_map_resolution: 0.1      # 网格分辨率 (m)
+  elevation_ema_alpha: 0.3           # EMA 平滑系数
+  elevation_confidence_decay: 0.95   # 置信度衰减因子
+
+  # ===== 可通行性分析 =====
+  terrain_type: "outdoor"              # 场景类型预设："indoor" / "outdoor"
+  max_slope_deg: 30.0                # 最大可通行坡度 (°)
+  max_roughness: 0.05                # 最大可通行粗糙度
+  max_step_height: 0.15              # 最大可通行台阶高度 (m)
+  min_points_per_cell: 3             # 最少观测点数
+  enable_conditional: true           # 是否启用有条件可通行标记
+
+  # ===== 地面点高度过滤（植被后处理）=====
+  ground_height_filter_enable: true  # 是否启用地面点统计高度过滤
+  ground_height_filter_k: 20        # KdTree 邻域点数
+  ground_height_filter_std_mult: 2.0 # 标准差倍数（mean ± N*stddev）
+
+  # ===== 高程图后处理 =====
+  fill_hole_iterations: 5            # 空洞填充迭代轮数
+  fill_hole_min_neighbors: 2         # 空洞填充最少有效邻居数（8邻域中）
+  median_filter_kernel: 5            # 中值滤波核大小（奇数）
+  fill_max_height_diff: 0.5          # 填充单元格与邻域高程差阈值 (m)
+
+  # ===== 法向量估计（旧版 pipeline）=====
   normal_search_radius: 0.5          # 法向量估计搜索半径 (m)
   normal_omp_threads: 4              # 法向量估计 OpenMP 线程数
+
+  # ===== 旧版分类参数 =====
   grid_resolution: 0.5               # 高程网格分辨率 (m)
-  min_points_per_cell: 1             # 每个网格最少点数
   ground_max_slope_deg: 40.0         # 地面最大坡度 (°)
   ground_max_roughness: 0.5          # 地面最大粗糙度
   ground_max_height_var: 0.4         # 地面最大高度方差
@@ -154,7 +219,8 @@ terrain_extract:
   ramps_traversable: true            # 坡道是否可通行
   min_observations: 1                # 最少观测次数
   save_traversable_only: true        # 仅保存可通行点
-  save_voxel_size: 0.1               # 保存前体素降采样分辨率 (m)
+  save_voxel_size: 0.0               # 保存前体素降采样分辨率 (m)，0=禁用
+  terrain_ground_voxel_size: 0.05    # 合并后地面点云降采样分辨率 (m)，0=禁用
 
 # 数据中断恢复
 gap_drop_thresh: 10                  # 触发中断事件的连续丢弃帧数阈值（默认2，范围1~10）

@@ -312,6 +312,41 @@ std::vector<std::pair<size_t, Eigen::Vector3d>> KeyframeManager::getAllKeyframeI
     return result;
 }
 
+std::vector<Keyframe> KeyframeManager::getNearbyKeyframes(size_t center_id, int n) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    std::vector<Keyframe> result;
+
+    if (keyframes_.empty() || n <= 0) {
+        return result;
+    }
+
+    // O(1) 定位 center 帧在 deque 中的偏移量
+    size_t front_id = keyframes_.front().id;
+    if (center_id < front_id) {
+        return result;  // 该关键帧已被滑动窗口移除
+    }
+    size_t center_offset = center_id - front_id;
+    if (center_offset >= keyframes_.size()) {
+        return result;  // ID 超出当前 deque 范围
+    }
+    // 防御性检查：确认 deque 中该位置的关键帧 ID 确实匹配
+    if (keyframes_[center_offset].id != center_id) {
+        LOG(WARNING) << "[KeyframeManager] getNearbyKeyframes: O(1) 查找 ID 不匹配: 期望="
+                     << center_id << " 实际=" << keyframes_[center_offset].id;
+        return result;
+    }
+
+    // 计算实际可取的前后范围（处理边界情况）
+    size_t start = (center_offset >= static_cast<size_t>(n)) ? (center_offset - n) : 0;
+    size_t end = std::min(center_offset + static_cast<size_t>(n), keyframes_.size() - 1);
+
+    result.reserve(end - start + 1);
+    for (size_t i = start; i <= end; ++i) {
+        result.push_back(keyframes_[i]);
+    }
+    return result;
+}
+
 size_t KeyframeManager::applyDeltaCorrection(size_t from_id_exclusive, const Eigen::Isometry3d& delta) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
 
@@ -367,23 +402,28 @@ std::optional<KeyframeManager::NearestKeyframeResult> KeyframeManager::findNeare
     const Eigen::Vector3d& position,
     double radius,
     const std::unordered_set<size_t>& skip_ids,
-    int skip_recent_n) const {
+    size_t query_id,
+    int skip_recent) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
 
-    // 关键帧数量不足时直接返回
-    if (static_cast<int>(keyframes_.size()) <= skip_recent_n) {
+    // 基于 ID 的跳过：仅搜索 ID ≤ max_allowed_id 的关键帧
+    // 当 query_id < skip_recent 时（系统启动初期），搜索范围为空
+    const size_t max_allowed_id = (static_cast<int>(query_id) >= skip_recent)
+                                      ? (query_id - static_cast<size_t>(skip_recent))
+                                      : 0;
+    if (static_cast<int>(query_id) < skip_recent) {
         return std::nullopt;
     }
-
-    // 搜索范围：排除最近 skip_recent_n 帧
-    const size_t search_end = keyframes_.size() - static_cast<size_t>(skip_recent_n);
 
     double best_dist = std::numeric_limits<double>::max();
     size_t best_id = 0;
     bool found = false;
 
-    for (size_t i = 0; i < search_end; ++i) {
-        const auto& kf = keyframes_[i];
+    for (const auto& kf : keyframes_) {
+        // 基于 ID 跳过最近帧（与 ISC 通道语义一致）
+        if (kf.id > max_allowed_id) {
+            continue;
+        }
 
         // 跳过已在去重集合中的帧
         if (skip_ids.count(kf.id) > 0) {

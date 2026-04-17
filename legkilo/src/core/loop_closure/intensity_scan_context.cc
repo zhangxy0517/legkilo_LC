@@ -216,12 +216,24 @@ std::optional<LoopCandidate> IntensityScanContext::detectLoopClosure(size_t quer
         return std::nullopt;
     }
 
-    // 确定搜索范围：跳过最近的 skip_recent 帧
-    int search_end = static_cast<int>(descriptors_.size()) - config_.skip_recent;
+    // 确定搜索范围：基于关键帧 ID 跳过最近的 skip_recent 帧
+    // 【语义统一】使用关键帧 ID 而非描述符数据库索引来确定搜索上界，
+    // 与 Proximity（KeyframeManager::findNearestKeyframe）的 skip_recent 语义保持一致。
+    // 当存在滑动窗口移除或无效帧跳过时，描述符数据库大小可能与关键帧 deque 大小不同，
+    // 基于 ID 的跳过确保两者跳过的实际帧范围相同。
+    int search_end = 0;
+    if (query_id >= static_cast<size_t>(config_.skip_recent)) {
+        size_t skip_threshold_id = query_id - static_cast<size_t>(config_.skip_recent);
+        // 在 keyframe_ids_ 中找到第一个 ID > skip_threshold_id 的位置作为搜索上界
+        // keyframe_ids_ 按添加顺序排列（ID 单调递增），可用 upper_bound
+        auto it = std::upper_bound(keyframe_ids_.begin(), keyframe_ids_.end(), skip_threshold_id);
+        search_end = static_cast<int>(std::distance(keyframe_ids_.begin(), it));
+    }
     if (search_end <= 0) {
         if (reject_reason) {
             *reject_reason = "历史帧不足: 当前描述符数=" + std::to_string(descriptors_.size())
-                           + ", 需跳过最近" + std::to_string(config_.skip_recent) + "帧"
+                           + ", 查询帧ID=" + std::to_string(query_id)
+                           + ", 需跳过最近" + std::to_string(config_.skip_recent) + "帧(基于ID)"
                            + ", 可搜索范围<=0";
         }
         return std::nullopt;
@@ -421,20 +433,15 @@ double IntensityScanContext::computeDistance(const ISCDescriptor& desc1,
         return 1.0;  // 返回最大距离，安全退出
     }
 
-    std::vector<bool> combined_valid_mask(cols, false);
-    for (int s = 0; s < cols; ++s) {
-        // 四个 norm 均 > 1e-6 才视为有效列
-        combined_valid_mask[s] = cache1.valid_col_mask[s] && cache2.valid_col_mask[s];
-    }
-
     // 列移位匹配：遍历所有可能的列移位量
+    // 注意：有效列掩码需要根据移位量动态计算，因此传入两个独立的 valid_col_mask
     for (int shift = 0; shift < S; ++shift) {
         double h_dist = columnShiftDistance(desc1.height_context, desc2.height_context, shift,
                                             cache1.height_col_norms, cache2.height_col_norms,
-                                            combined_valid_mask);
+                                            cache1.valid_col_mask, cache2.valid_col_mask);
         double i_dist = columnShiftDistance(desc1.intensity_context, desc2.intensity_context, shift,
                                             cache1.intensity_col_norms, cache2.intensity_col_norms,
-                                            combined_valid_mask);
+                                            cache1.valid_col_mask, cache2.valid_col_mask);
         double combined_dist = hw * h_dist + iw * i_dist;
 
         if (combined_dist < min_dist) {
@@ -453,7 +460,8 @@ double IntensityScanContext::columnShiftDistance(const Eigen::MatrixXd& m1,
                                                  int shift,
                                                  const Eigen::VectorXd& col_norms1,
                                                  const Eigen::VectorXd& col_norms2,
-                                                 const std::vector<bool>& valid_mask) const {
+                                                 const std::vector<bool>& valid_mask1,
+                                                 const std::vector<bool>& valid_mask2) const {
     const int cols = static_cast<int>(m1.cols());
 
     // 安全检查：shift 必须在 [0, cols) 范围内
@@ -483,6 +491,15 @@ double IntensityScanContext::columnShiftDistance(const Eigen::MatrixXd& m1,
         norms2_shifted.tail(shift) = col_norms2.head(shift);
     }
 
+    // 构造移位后的有效列掩码：对 desc2 的 valid_mask 做相同的循环左移，
+    // 然后与 desc1 的 valid_mask 取交集，确保两通道在移位后的列对齐下均有效
+    std::vector<bool> valid_mask_shifted(cols, false);
+    for (int s = 0; s < cols; ++s) {
+        // m2_shifted 的第 s 列对应原始 desc2 的第 (s+shift)%cols 列
+        int orig_idx = (s + shift) % cols;
+        valid_mask_shifted[s] = valid_mask1[s] && valid_mask2[orig_idx];
+    }
+
     // 向量化计算所有列的 dot product
     Eigen::VectorXd dots = (m1.array() * m2_shifted.array()).colwise().sum();
 
@@ -491,10 +508,14 @@ double IntensityScanContext::columnShiftDistance(const Eigen::MatrixXd& m1,
     int valid_cols = 0;
 
     for (int s = 0; s < cols; ++s) {
-        // 使用预计算的 norm 和有效列掩码
+        // 使用移位后的有效列掩码：跳过两通道交集中无效的列
+        if (!valid_mask_shifted[s]) {
+            continue;
+        }
+
+        // 额外的单通道 norm 安全检查（防止除零）
         double n1 = col_norms1(s);
         double n2 = norms2_shifted(s);
-
         if (n1 < 1e-6 || n2 < 1e-6) {
             continue;
         }

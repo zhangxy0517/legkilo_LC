@@ -8,6 +8,8 @@
 
 #include <glog/logging.h>
 
+#include <pcl/common/transforms.h>
+
 #include "common/timer_utils.hpp"
 
 namespace legkilo {
@@ -197,6 +199,7 @@ void LoopClosureHandler::clearBoundaryInfo() {
     boundary_query_old_pose_ = Eigen::Isometry3d::Identity();
     boundary_query_id_ = 0;
     boundary_frame_counter_ = 0;
+    boundary_old_poses_.clear();
 }
 
 bool LoopClosureHandler::checkBoundaryCompensationFailure(
@@ -210,11 +213,62 @@ bool LoopClosureHandler::checkBoundaryCompensationFailure(
                    << " 相对平移=" << std::fixed << std::setprecision(4) << rel_trans << " m"
                    << " > boundary_fail_thresh=" << boundary_fail_thresh << " m"
                    << "，标记帧 " << to_id << " 为无效帧并跳过里程计因子";
-        pose_graph_->ensureInitialValue(to_id, to_pose);
+        // 【修复】不再调用 ensureInitialValue()，避免将无因子约束的变量注入 ISAM2
+        // 导致 IndeterminantLinearSystemException。无效帧不应在 ISAM2 中有任何存在。
         keyframe_manager_->markKeyframeInvalid(to_id);
         return true;  // 补偿失败
     }
     return false;  // 补偿正常
+}
+
+bool LoopClosureHandler::rollbackOptimization(
+    const std::map<size_t, Eigen::Isometry3d>& old_poses,
+    const std::string& reason) {
+    // 1. 尝试快照恢复（精确恢复到优化前状态，零累积误差）
+    bool snapshot_ok = pose_graph_->rollbackToSnapshot();
+
+    if (!snapshot_ok) {
+        // 2. 快照不可用，回退到旧方案：移除回环因子 + 覆盖估计 + 重建 ISAM2
+        LOG(WARNING) << "[LoopClosureHandler] 快照恢复不可用，回退到旧方案: "
+                     << "removeLastLoopFactor + overrideEstimates";
+        if (!pose_graph_->removeLastLoopFactor()) {
+            LOG(ERROR) << "[LoopClosureHandler] removeLastLoopFactor 失败，ISAM2 已尝试通过重建恢复"
+                       << (pose_graph_->isDegraded() ? "（优化器已降级）" : "（重建成功）");
+        }
+        if (pose_graph_->isReset()) {
+            LOG(WARNING) << "[LoopClosureHandler] 优化器已执行\"重新开始\"回退，重置回环计数器";
+            loop_count_.store(0);
+            pose_graph_->clearReset();
+        }
+        pose_graph_->overrideEstimates(old_poses, true);
+    } else {
+        LOG(WARNING) << "[LoopClosureHandler] 快照恢复成功，已精确恢复到优化前状态";
+    }
+
+    // 3. 回滚 KeyframeManager 位姿
+    for (const auto& [id, old_pose] : old_poses) {
+        keyframe_manager_->updateKeyframePose(id, old_pose);
+    }
+
+    // 4. 标记安全阀已触发
+    safety_valve_triggered_ = true;
+
+    LOG(WARNING) << "[LoopClosureHandler] 安全阀回滚完成: " << reason
+                 << " | 恢复方式=" << (snapshot_ok ? "快照恢复" : "旧方案兜底");
+
+    // 【终端提示】安全阀触发 - 黄色警告（始终输出）
+    {
+        std::ostringstream oss;
+        oss << "\033[33m"
+            << "[LoopClosure] ⚠ 安全阀触发，回环已拒绝并回滚"
+            << "\033[0m"
+            << "\n  原因: " << reason
+            << "\n  恢复方式: " << (snapshot_ok ? "快照恢复" : "旧方案兜底")
+            << std::endl;
+        std::cout << oss.str() << std::flush;
+    }
+
+    return true;
 }
 
 void LoopClosureHandler::processKeyframe(KeyframeInput input) {
@@ -292,13 +346,26 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                 boundary_is_exact_formula = true;
             } else {
                 // 【场景C】帧来自未修正的 ESKF + 连续回环或异常情况
-                // prev_kf 不是 query_id 帧，回退到使用 boundary_delta_ 的近似公式
-                LOG(WARNING) << "[LoopClosureHandler] 边界帧对齐: prev_kf->id="
-                             << boundary_prev_kf->id << " != boundary_query_id_="
-                             << boundary_query_id_
-                             << "，回退到近似公式（delta 均匀性假设）";
-                prev_pose_before_correction = boundary_delta_.inverse() * boundary_prev_kf->pose;
-                boundary_is_exact_formula = false;
+                // prev_kf 不是 query_id 帧，优先从 boundary_old_poses_ 精确查找旧位姿
+                auto old_pose_it = boundary_old_poses_.find(boundary_prev_kf->id);
+                if (old_pose_it != boundary_old_poses_.end()) {
+                    // 【精确公式】直接使用记录的旧位姿，无需依赖 delta 均匀性假设
+                    prev_pose_before_correction = old_pose_it->second;
+                    boundary_is_exact_formula = true;
+                    LOG(INFO) << "[LoopClosureHandler] 边界帧对齐: prev_kf->id="
+                              << boundary_prev_kf->id << " != boundary_query_id_="
+                              << boundary_query_id_
+                              << "，从 boundary_old_poses_ 精确查找到旧位姿";
+                } else {
+                    // 【近似公式回退】prev_kf 不在优化覆盖范围内，回退到 delta 近似
+                    LOG(WARNING) << "[LoopClosureHandler] 边界帧对齐: prev_kf->id="
+                                 << boundary_prev_kf->id << " != boundary_query_id_="
+                                 << boundary_query_id_
+                                 << " 且不在 boundary_old_poses_ 中"
+                                 << "，回退到近似公式（delta 均匀性假设）";
+                    prev_pose_before_correction = boundary_delta_.inverse() * boundary_prev_kf->pose;
+                    boundary_is_exact_formula = false;
+                }
             }
 
             // 【坐标系一致性断言】
@@ -496,6 +563,29 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
         // 坐标系不一致导致相对位姿计算错误。
         auto prev_kf = keyframe_manager_->getKeyframe(last_keyframe_id_.value());
         if (prev_kf.has_value()) {
+          // 【重启帧机制】安全阀触发回滚后，若存在丢帧（队列积压），
+          // 为当前帧添加先验因子作为新起点，避免与远古帧建立不合理的跨帧约束
+          bool restart_frame_handled = false;  // 标志位替代 goto
+          if (safety_valve_triggered_) {
+              if (kf_id > last_keyframe_id_.value() + 1) {
+                  // 存在丢帧：将当前帧视为"重启帧"，添加先验因子
+                  pose_graph_->addPriorFactor(kf_id, input.pose);
+                  last_keyframe_id_ = kf_id;
+                  consecutive_skip_count_ = 0;
+                  safety_valve_triggered_ = false;
+                  LOG(WARNING) << "[LoopClosureHandler] 【重启帧】安全阀回滚后检测到丢帧，"
+                               << "为帧 " << kf_id << " 添加先验因子作为新起点"
+                               << "（上一有效帧=" << prev_kf->id
+                               << "，跳过了 " << (kf_id - prev_kf->id - 1) << " 帧）";
+                  // 跳过后续里程计因子逻辑，直接进入 ISC 描述符生成
+                  restart_frame_handled = true;
+              } else {
+                  // 帧连续（无丢帧）：按正常流程处理
+                  safety_valve_triggered_ = false;
+              }
+          }
+
+          if (!restart_frame_handled)
           do {  // 结构化控制流：使用 do-while(false) + break 替代 goto skip_odom_factor
             // 【跨帧检测】当 prev_kf->id 与 kf_id 之间存在被跳过的帧时输出提示
             // 这通常发生在之前的帧因补偿失败或极端异常被跳过后，
@@ -549,7 +639,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                 {
                     double deferred_rel_trans = (deferred.from_pose.inverse() * deferred.to_pose).translation().norm();
                     double warn_thresh = config_.keyframe_config.keyframe_dist_thresh * 3.0;
-                    double error_thresh = config_.keyframe_config.keyframe_dist_thresh * 5.0;
+double error_thresh = config_.keyframe_config.keyframe_dist_thresh * config_.odom_error_multiplier;
 
                     if (is_boundary_frame) {
                         // 【优雅降级】边界帧补偿失败检测
@@ -577,9 +667,9 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                                        << " 相对平移=" << std::fixed << std::setprecision(4) << deferred_rel_trans << " m"
                                        << " (阈值=" << error_thresh << " m)"
                                        << " needs_delta_correction=" << (input.needs_delta_correction ? "true" : "false")
-                                       << "，跳过该里程计因子（非边界帧）";
-                            // 确保 to_id 有初始值，避免位姿图断裂
-                            pose_graph_->ensureInitialValue(kf_id, input.pose);
+                                       << "，标记帧 " << kf_id << " 为无效帧并跳过里程计因子（非边界帧）";
+                            // 【修复】不再调用 ensureInitialValue()，避免注入无因子约束的欠约束变量到 ISAM2
+                            keyframe_manager_->markKeyframeInvalid(kf_id);
                             break;  // 跳过里程计因子
                         }
                         LOG_IF(WARNING, deferred_rel_trans > warn_thresh)
@@ -630,7 +720,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                 {
                     double odom_rel_trans = (from_pose_for_odom.inverse() * input.pose).translation().norm();
                     double warn_thresh = config_.keyframe_config.keyframe_dist_thresh * 3.0;
-                    double error_thresh = config_.keyframe_config.keyframe_dist_thresh * 5.0;
+double error_thresh = config_.keyframe_config.keyframe_dist_thresh * config_.odom_error_multiplier;
 
                     if (is_boundary_frame) {
                         // 【优雅降级】边界帧补偿失败检测
@@ -656,18 +746,45 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                                 << "[LoopClosureHandler] 边界帧噪声放松倍数超过10倍，约束力极弱";
                         }
                     } else {
-                        // 非边界帧：极端异常时跳过，但确保 to_id 有初始值
+                        // 非边界帧：极端异常时标记无效并跳过（不注入 ISAM2 初始值，避免欠约束变量）
                         if (odom_rel_trans > error_thresh) {
-                            LOG(ERROR) << "[LoopClosureHandler] 里程计因子相对平移严重异常: "
-                                       << prev_kf->id << " -> " << kf_id
-                                       << " 相对平移=" << std::fixed << std::setprecision(4) << odom_rel_trans << " m"
-                                       << " (阈值=" << error_thresh << " m)"
-                                       << " from_pose来源=" << from_source
-                                       << "，跳过该里程计因子（非边界帧）";
-                            pose_graph_->ensureInitialValue(kf_id, input.pose);
-                            break;  // 跳过里程计因子
+                            // 【雪崩防护】检查是否需要强制接纳：
+                            //   条件1: 连续跳过计数器达到 max_consecutive_skip（快速响应）
+                            //   条件2: 跨帧跳过帧数达到 max_skip_frames（硬上限兜底）
+                            size_t skipped_frames_count = kf_id - prev_kf->id - 1;
+                            bool force_by_consecutive = (consecutive_skip_count_ + 1) >= config_.max_consecutive_skip;
+                            bool force_by_skip_frames = static_cast<int>(skipped_frames_count) >= config_.max_skip_frames;
+
+                            if (force_by_consecutive || force_by_skip_frames) {
+                                // 强制接纳：使用放松噪声模型，打破雪崩循环
+                                double scale = std::max(1.0, odom_rel_trans / warn_thresh);
+                                odom_noise_scale = scale;
+                                consecutive_skip_count_ = 0;  // 强制接纳后重置计数器
+                                LOG(WARNING) << "[LoopClosureHandler] 【雪崩防护】强制接纳非边界帧里程计因子: "
+                                             << prev_kf->id << " -> " << kf_id
+                                             << " 相对平移=" << std::fixed << std::setprecision(4) << odom_rel_trans << " m"
+                                             << " (阈值=" << error_thresh << " m)"
+                                             << " 原因=" << (force_by_consecutive
+                                                    ? "连续跳过" + std::to_string(consecutive_skip_count_ + 1) + "帧达到阈值" + std::to_string(config_.max_consecutive_skip)
+                                                    : "跨帧跳过" + std::to_string(skipped_frames_count) + "帧达到硬上限" + std::to_string(config_.max_skip_frames))
+                                             << " noise_scale=" << std::setprecision(2) << scale
+                                             << " from_pose来源=" << from_source;
+                                // 不 break，继续执行 addOdomFactor
+                            } else {
+                                // 正常拒绝：递增连续跳过计数器，标记无效帧
+                                consecutive_skip_count_++;
+                                LOG(ERROR) << "[LoopClosureHandler] 里程计因子相对平移严重异常: "
+                                           << prev_kf->id << " -> " << kf_id
+                                           << " 相对平移=" << std::fixed << std::setprecision(4) << odom_rel_trans << " m"
+                                           << " (阈值=" << error_thresh << " m)"
+                                           << " from_pose来源=" << from_source
+                                           << "，标记帧 " << kf_id << " 为无效帧并跳过里程计因子（非边界帧）"
+                                           << " 连续跳过=" << consecutive_skip_count_ << "/" << config_.max_consecutive_skip;
+                                keyframe_manager_->markKeyframeInvalid(kf_id);
+                                break;  // 跳过里程计因子
+                            }
                         }
-                        LOG_IF(WARNING, odom_rel_trans > warn_thresh)
+                        LOG_IF(WARNING, odom_rel_trans > warn_thresh && odom_rel_trans <= error_thresh)
                             << "[LoopClosureHandler] 里程计因子相对平移偏大: "
                             << prev_kf->id << " -> " << kf_id
                             << " 相对平移=" << std::fixed << std::setprecision(4) << odom_rel_trans << " m"
@@ -682,6 +799,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                 // 当 checkBoundaryCompensationFailure() 或非边界帧严重异常触发 break 时，
                 // 此赋值被跳过，last_keyframe_id_ 保持指向上一个有效帧。
                 last_keyframe_id_ = kf_id;  // 里程计因子成功添加后更新
+                consecutive_skip_count_ = 0;  // 里程计因子成功添加，重置连续跳过计数器
 
                 // 【诊断日志】里程计因子来源（需求4.3）
                 if (config_.verbose) {
@@ -701,6 +819,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
           } while(false);  // 结构化控制流：break 跳转到此处，跳过里程计因子的添加
         }
     }
+    // 【重启帧机制】重启帧通过 restart_frame_handled 标志位跳过里程计因子逻辑
     // 【需求4修复】last_keyframe_id_ 不再在此处无条件更新。
     // 已移至里程计因子（或先验因子）成功添加后立即更新，
     // 确保当因子被跳过时 last_keyframe_id_ 保持指向上一个有效帧，
@@ -891,24 +1010,57 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
         auto query_kf = keyframe_manager_->getKeyframe(kf_id);
 
         // 空间距离预筛选：计算候选帧与当前帧的欧氏距离
-        if (match_kf.has_value() && query_kf.has_value()) {
-            double spatial_dist = (match_kf->pose.translation() - query_kf->pose.translation()).norm();
-            if (spatial_dist > config_.candidate_max_dist) {
-                LOG(INFO) << "[LoopClosureHandler] 空间距离预筛选拒绝: "
-                          << candidate.match_id << " <-> " << kf_id
-                          << "，距离=" << std::fixed << std::setprecision(2) << spatial_dist
-                          << "m > 阈值" << config_.candidate_max_dist << "m";
-                if (config_.verbose) {
-                    std::ostringstream oss;
-                    oss << "\033[36m"
-                        << "[LoopClosure] [ISC] ✘ 条件未通过 [阶段2.5-空间距离预筛选]: "
-                        << "帧对 " << candidate.match_id << " <-> " << kf_id
-                        << " | 距离=" << std::fixed << std::setprecision(2) << spatial_dist
-                        << "m > 阈值" << config_.candidate_max_dist << "m"
-                        << "\033[0m" << std::endl;
-                    std::cout << oss.str() << std::flush;
+        // 【坐标系一致性说明】（需求 1.3）
+        //   正常流程下，match_kf 和 query_kf 的位姿都在同一坐标系中：
+        //   - match_kf 作为历史帧，其位姿在 executeLoopVerification() 中通过
+        //     updateKeyframePose() 更新到最新的 ISAM2 优化坐标系
+        //   - query_kf 的位姿要么来自修正后的 ESKF（needs_delta_correction=false），
+        //     要么在步骤2.0中通过 applyDeltaCorrection() 补偿到新坐标系
+        //   当 match_kf 被滑动窗口移除出 KeyframeManager 时，回退到 ISAM2 的
+        //   getEstimate() 获取位姿，确保距离检查不被跳过。
+        {
+            Eigen::Vector3d match_pos, query_pos;
+            bool has_match_pos = false, has_query_pos = false;
+
+            if (match_kf.has_value()) {
+                match_pos = match_kf->pose.translation();
+                has_match_pos = true;
+            } else {
+                // match_kf 被滑动窗口移除，回退到 ISAM2 估计位姿
+                Eigen::Isometry3d isam2_pose = pose_graph_->getEstimate(candidate.match_id);
+                if (!isam2_pose.translation().isZero(1e-10)) {
+                    match_pos = isam2_pose.translation();
+                    has_match_pos = true;
+                    LOG(INFO) << "[LoopClosureHandler] 空间距离预筛选: match_kf "
+                              << candidate.match_id << " 不在 KeyframeManager 中，"
+                              << "回退使用 ISAM2 估计位姿";
                 }
-                return;  // 跳过 GICP 验证
+            }
+
+            if (query_kf.has_value()) {
+                query_pos = query_kf->pose.translation();
+                has_query_pos = true;
+            }
+
+            if (has_match_pos && has_query_pos) {
+                double spatial_dist = (match_pos - query_pos).norm();
+                if (spatial_dist > config_.candidate_max_dist) {
+                    LOG(INFO) << "[LoopClosureHandler] 空间距离预筛选拒绝: "
+                              << candidate.match_id << " <-> " << kf_id
+                              << "，距离=" << std::fixed << std::setprecision(2) << spatial_dist
+                              << "m > 阈值" << config_.candidate_max_dist << "m";
+                    if (config_.verbose) {
+                        std::ostringstream oss;
+                        oss << "\033[36m"
+                            << "[LoopClosure] [ISC] ✘ 条件未通过 [阶段2.5-空间距离预筛选]: "
+                            << "帧对 " << candidate.match_id << " <-> " << kf_id
+                            << " | 距离=" << std::fixed << std::setprecision(2) << spatial_dist
+                            << "m > 阈值" << config_.candidate_max_dist << "m"
+                            << "\033[0m" << std::endl;
+                        std::cout << oss.str() << std::flush;
+                    }
+                    return;  // 跳过 GICP 验证
+                }
             }
         }
 
@@ -975,7 +1127,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
             std::cout << oss.str() << std::flush;
         }
 
-        // 4.5 【邻近轨迹回环检测】仅当 ISC 未找到候选时触发
+        // 4.5 【邻近轨迹回环检测】ISC 未找到候选时触发
         if (config_.proximity_loop_enable) {
             // 计算搜索半径：优先使用独立配置，否则回退到 max_correction_dist
             double search_radius = config_.proximity_search_radius > 0.0
@@ -988,7 +1140,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
 
                 auto nearest = keyframe_manager_->findNearestKeyframe(
                     query_pos, search_radius, matched_frame_ids_,
-                    config_.isc_config.skip_recent);
+                    kf_id, config_.isc_config.skip_recent);
 
                 if (nearest.has_value()) {
                     size_t prox_match_id = nearest->id;
@@ -1006,37 +1158,25 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
                         std::cout << oss.str() << std::flush;
                     }
 
-                    // 空间距离预筛选（使用 Proximity 独立阈值，≤0 时回退使用搜索半径）
-                    const double prox_candidate_max_dist =
-                        config_.proximity_candidate_max_dist > 0.0
-                            ? config_.proximity_candidate_max_dist
-                            : search_radius;
-                    if (prox_dist > prox_candidate_max_dist) {
-                        LOG(INFO) << "[LoopClosureHandler] [Proximity] 空间距离预筛选拒绝: "
-                                  << prox_match_id << " <-> " << kf_id
-                                  << "，距离=" << std::fixed << std::setprecision(2) << prox_dist
-                                  << "m > 阈值" << prox_candidate_max_dist << "m";
-                    } else {
-                        auto match_kf = keyframe_manager_->getKeyframe(prox_match_id);
-                        if (match_kf.has_value() && query_kf.has_value() &&
-                            match_kf->cloud_local && query_kf->cloud_local) {
-                            // 邻近回环初始猜测：直接使用里程计相对位姿（无 ISC yaw shift）
-                            Eigen::Isometry3d init_guess = match_kf->pose.inverse() * query_kf->pose;
+                    auto match_kf = keyframe_manager_->getKeyframe(prox_match_id);
+                    if (match_kf.has_value() && query_kf.has_value() &&
+                        match_kf->cloud_local && query_kf->cloud_local) {
+                        // 邻近回环初始猜测：直接使用里程计相对位姿（无 ISC yaw shift）
+                        Eigen::Isometry3d init_guess = match_kf->pose.inverse() * query_kf->pose;
 
-                            // NaN/Inf 安全检查
-                            if (!init_guess.matrix().allFinite()) {
-                                LOG(WARNING) << "[LoopClosureHandler] [Proximity] 初始猜测包含 NaN/Inf，回退到单位矩阵";
-                                init_guess = Eigen::Isometry3d::Identity();
-                            }
-
-                            // 调用统一的 GICP 验证 + 位姿图优化流水线
-                            executeLoopVerification(prox_match_id, kf_id, init_guess,
-                                                    LoopSource::Proximity, -1.0);
-                        } else {
-                            LOG(WARNING) << "[LoopClosureHandler] [Proximity] 跳过邻近候选: "
-                                         << prox_match_id << " <-> " << kf_id
-                                         << "，原因=数据不完整";
+                        // NaN/Inf 安全检查
+                        if (!init_guess.matrix().allFinite()) {
+                            LOG(WARNING) << "[LoopClosureHandler] [Proximity] 初始猜测包含 NaN/Inf，回退到单位矩阵";
+                            init_guess = Eigen::Isometry3d::Identity();
                         }
+
+                        // 调用统一的 GICP 验证 + 位姿图优化流水线
+                        executeLoopVerification(prox_match_id, kf_id, init_guess,
+                                                LoopSource::Proximity, -1.0);
+                    } else {
+                        LOG(WARNING) << "[LoopClosureHandler] [Proximity] 跳过邻近候选: "
+                                     << prox_match_id << " <-> " << kf_id
+                                     << "，原因=数据不完整";
                     }
                 } else {
                     // 邻近搜索未找到候选
@@ -1055,7 +1195,7 @@ void LoopClosureHandler::processKeyframe(KeyframeInput input) {
     }
 }
 
-void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_id,
+bool LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_id,
                                                    const Eigen::Isometry3d& init_guess,
                                                    LoopSource source, double isc_score) {
     const std::string source_tag = (source == LoopSource::ISC) ? "[ISC]" : "[Proximity]";
@@ -1075,7 +1215,7 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
         !match_kf->cloud_local || !query_kf->cloud_local) {
         LOG(WARNING) << "[LoopClosureHandler] " << source_tag << " 数据不完整，跳过验证: "
                      << match_id << " <-> " << query_id;
-        return;
+        return false;
     }
 
     // 【诊断日志】GICP 验证开始前输出初始猜测信息
@@ -1091,14 +1231,81 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
 
     VerificationResult vr;
     Timer::measure("LC: GICP Verify", [&]() {
+        // 确定 target 点云：dense 模式下合并候选帧前后 N 帧点云
+        CloudPtr target_cloud = match_kf->cloud_local;
+
+        if (config_.gicp_config.dense_enable) {
+            const int nearby_n = config_.gicp_config.dense_nearby_frames;
+            auto nearby_kfs = keyframe_manager_->getNearbyKeyframes(match_id, nearby_n);
+
+            if (nearby_kfs.size() > 1) {
+                // 候选帧位姿的逆，用于将邻近帧点云变换到候选帧局部坐标系
+                Eigen::Isometry3d T_match_inv = match_kf->pose.inverse();
+
+                auto dense_cloud = std::make_shared<PointCloudType>();
+                // 先加入候选帧自身的点云
+                *dense_cloud += *(match_kf->cloud_local);
+
+                int merged_count = 0;
+                for (const auto& nb_kf : nearby_kfs) {
+                    if (nb_kf.id == match_id) continue;  // 跳过 center 帧自身（已加入）
+
+                    // 跳过空点云
+                    if (!nb_kf.cloud_local || nb_kf.cloud_local->empty()) continue;
+
+                    // 跳过位姿包含 NaN/Inf 的帧
+                    if (!nb_kf.pose.matrix().allFinite()) {
+                        LOG(WARNING) << "[LoopClosureHandler] Dense 模式: 邻近帧 ID=" << nb_kf.id
+                                     << " 位姿包含 NaN/Inf，跳过";
+                        continue;
+                    }
+
+                    // 使用 PCL 批量变换替代逐点 Eigen 变换
+                    Eigen::Isometry3d T_rel = T_match_inv * nb_kf.pose;
+                    PointCloudType transformed;
+                    pcl::transformPointCloud(*nb_kf.cloud_local, transformed, T_rel.matrix().cast<float>());
+                    *dense_cloud += transformed;
+                    merged_count++;
+                }
+
+                if (merged_count > 0) {
+                    dense_cloud->width = dense_cloud->points.size();
+                    dense_cloud->height = 1;
+                    dense_cloud->is_dense = false;
+
+                    // Dense 预降采样：减少送入 GICP 的冗余点
+                    size_t original_size = dense_cloud->points.size();
+                    float ds_res = static_cast<float>(config_.gicp_config.downsampling_resolution);
+                    pcl::VoxelGrid<PointType> pre_ds;
+                    pre_ds.setLeafSize(ds_res, ds_res, ds_res);
+                    pre_ds.setInputCloud(dense_cloud);
+                    auto ds_cloud = std::make_shared<PointCloudType>();
+                    pre_ds.filter(*ds_cloud);
+
+                    if (static_cast<int>(ds_cloud->points.size()) >= config_.gicp_config.min_registration_points) {
+                        target_cloud = ds_cloud;
+                        LOG(INFO) << "[LoopClosureHandler] Dense 模式: 合并 " << (merged_count + 1)
+                                  << " 帧点云 (候选帧+" << merged_count << " 邻近帧)"
+                                  << ", 原始点数=" << original_size
+                                  << ", 预降采样后=" << ds_cloud->points.size();
+                    } else {
+                        target_cloud = dense_cloud;
+                        LOG(WARNING) << "[LoopClosureHandler] Dense 预降采样后点数过少 ("
+                                     << ds_cloud->points.size() << " < " << config_.gicp_config.min_registration_points
+                                     << ")，使用原始合并点云 (" << original_size << " 点)";
+                    }
+                }
+            }
+        }
+
         vr = gicp_verifier_->verify(
-            match_kf->cloud_local, query_kf->cloud_local, init_guess);
+            target_cloud, query_kf->cloud_local, init_guess, config_.gicp_config.dense_enable);
     });
 
     // GICP 验证完成后检查退出标志
     if (!running_.load()) {
         LOG(INFO) << "[LoopClosureHandler] 检测到退出信号，跳过优化步骤";
-        return;
+        return false;
     }
 
     if (vr.success) {
@@ -1107,7 +1314,8 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             LOG(INFO) << "[LoopClosureHandler] " << source_tag << " [DEBUG] GICP 验证通过，跳过后续优化"
                       << "\n  回环帧对: " << match_id << " <-> " << query_id
                       << "\n  GICP fitness: " << vr.fitness_score
-                      << "\n  GICP inliers: " << vr.num_inliers;
+                      << "\n  GICP inliers: " << vr.num_inliers
+                      << "\n  GICP overlap: " << std::fixed << std::setprecision(4) << vr.overlap_ratio;
             if (isc_score >= 0.0) {
                 LOG(INFO) << "  ISC 得分: " << std::fixed << std::setprecision(4) << isc_score;
             }
@@ -1122,6 +1330,7 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
                 }
                 oss << "\n  GICP fitness: " << std::setprecision(4) << vr.fitness_score
                     << "\n  GICP inliers: " << vr.num_inliers
+                    << "\n  GICP overlap: " << std::setprecision(4) << vr.overlap_ratio
                     << std::endl;
                 std::cout << oss.str() << std::flush;
             }
@@ -1134,29 +1343,95 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
                 loop_edges_.push_back(edge);
             }
             matched_frame_ids_.insert(match_id);
-            return;
+            return true;  // debug 模式下视为成功
         }
 
-        // 6. 【预检查】在添加回环因子前，预估修正量是否会超过安全阀阈值
+        // 5.5 【GICP 一致性校验】检查 T_target_source 的平移范数与帧间空间距离是否一致
+        //    防止 GICP 收敛到错误的局部最优（如 T ≈ 单位矩阵但帧间距离很大）
+        const double T_trans_norm = vr.T_target_source.translation().norm();
+        const double spatial_distance = (match_kf->pose.translation() - query_kf->pose.translation()).norm();
+        if (spatial_distance > config_.min_dist_for_consistency_check) {
+            const double consistency_ratio = T_trans_norm / spatial_distance;
+            if (consistency_ratio < config_.consistency_ratio_thresh) {
+                LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
+                             << " GICP 一致性校验失败: T_trans_norm=" << std::fixed << std::setprecision(4)
+                             << T_trans_norm << " m, spatial_distance=" << spatial_distance << " m"
+                             << ", 一致性比率=" << consistency_ratio
+                             << " < 阈值 " << config_.consistency_ratio_thresh
+                             << " | 帧对 " << match_id << " <-> " << query_id
+                             << (vr.used_identity_guess ? " [仅第二次通过]" : "")
+                             << "，GICP 可能收敛到错误局部最优，拒绝该配准结果\033[0m";
+                return false;
+            }
+        }
+
+        // 5.6 【仅第二次通过警告】当第一次尝试 inliers 显著高于第二次时，提示局部最优风险
+        if (vr.used_identity_guess && vr.first_attempt_inliers > vr.num_inliers * 1.2) {
+            LOG(WARNING) << "[LoopClosureHandler] " << source_tag
+                         << " 局部最优风险: 仅第二次通过但第一次 inliers(" << vr.first_attempt_inliers
+                         << ") > 第二次 inliers(" << vr.num_inliers << ") × 1.2"
+                         << " | 帧对 " << match_id << " <-> " << query_id;
+        }
+
+        // 5.7 【旋转一致性检查】检查 GICP 配准结果 yaw 与初始猜测 yaw 是否一致
+        //    防止 GICP 收敛到错误的局部最优（如初始猜测 yaw=98° 但配准结果 yaw=4°）
+        //    跳过条件：初始猜测旋转接近单位矩阵（yaw < 5°）或仅第二次通过（丢弃了旋转信息）
+        const double ig_yaw_rad = std::atan2(init_guess.linear()(1, 0), init_guess.linear()(0, 0));
+        const double ig_yaw_deg = std::abs(ig_yaw_rad * 180.0 / M_PI);
+        const double result_yaw_rad = std::atan2(vr.T_target_source.linear()(1, 0), vr.T_target_source.linear()(0, 0));
+        const double result_yaw_deg = result_yaw_rad * 180.0 / M_PI;
+        // delta_yaw: 初始猜测 yaw 与配准结果 yaw 的差值（考虑角度环绕）
+        double delta_yaw_deg = std::abs(ig_yaw_rad - result_yaw_rad) * 180.0 / M_PI;
+        if (delta_yaw_deg > 180.0) delta_yaw_deg = 360.0 - delta_yaw_deg;
+
+        if (!vr.used_identity_guess && ig_yaw_deg >= 5.0) {
+            // 初始猜测有旋转信息且非仅第二次通过，执行旋转一致性检查
+            if (delta_yaw_deg > config_.max_yaw_deviation) {
+                LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
+                             << " 旋转一致性检查失败: delta_yaw=" << std::fixed << std::setprecision(2)
+                             << delta_yaw_deg << "° > 阈值 " << config_.max_yaw_deviation << "°"
+                             << " | 初始猜测 yaw=" << (ig_yaw_rad * 180.0 / M_PI) << "°"
+                             << ", 配准结果 yaw=" << result_yaw_deg << "°"
+                             << " | 帧对 " << match_id << " <-> " << query_id
+                             << "，GICP 可能收敛到错误局部最优，拒绝该配准结果\033[0m";
+                return false;
+            }
+        }
+
+        // 6. 【预检查】在添加回环因子前，预估修正量是否会超过预检查阈值
         //    利用 GICP 的 T_target_source 和当前关键帧位姿，预估优化后的修正量。
         //    如果预估修正量超过阈值，直接拒绝，不添加因子到 ISAM2 中，
-        //    避免被拒绝的回环因子永久存在于贝叶斯树中持续影响后续优化。
+        //    避免明显不合理的回环因子进入贝叶斯树影响后续优化。
         {
             // 预估修正量：根据 GTSAM BetweenFactor 语义 T_relative = T_from^{-1} * T_to，
             // 有 T_target_source = T_match^{-1} * T_query，因此 T_query_expected = T_match * T_target_source
             Eigen::Isometry3d expected_query_pose = match_kf->pose * vr.T_target_source;
             double estimated_correction = (expected_query_pose.translation() - query_kf->pose.translation()).norm();
-            if (estimated_correction > effective_max_correction_dist * 1.2) {
-                // 使用 1.2 倍阈值作为预检查门限（比安全阀略宽松，留一定余量避免误拒绝）。
-                // 预检查方向已修正为正确的 T_match * T_target_source，预估值更准确，
-                // 同时后端已实现因子移除机制，即使预检查漏过，安全阀也能彻底回滚。
+
+            // 【仅第二次通过】施加更严格的预检查阈值
+            double precheck_base = effective_max_correction_dist;
+            if (vr.used_identity_guess) {
+                precheck_base *= 0.5;
+                LOG(INFO) << "[LoopClosureHandler] " << source_tag
+                          << " 仅第二次通过，预检查阈值收紧: "
+                          << effective_max_correction_dist << " m -> " << precheck_base << " m";
+            }
+            const double precheck_thresh = precheck_base * 1.2;
+
+            if (estimated_correction > precheck_thresh) {
+                // 使用 1.2 倍阈值作为预检查门限，留一定余量避免误拒绝。
+                // 预检查方向已修正为正确的 T_match * T_target_source，预估值更准确。
+                // 后端仍保留 NaN/Inf 安全阀和快照恢复机制作为最后防线。
                 LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
                              << " 预检查拒绝: 预估修正量=" << std::fixed << std::setprecision(4)
                              << estimated_correction << " m > 预检查阈值 "
-                             << (effective_max_correction_dist * 1.2) << " m"
-                             << "（安全阀阈值=" << effective_max_correction_dist << " m）"
+                             << precheck_thresh << " m"
+                             << "（基础阈值=" << precheck_base << " m"
+                             << (vr.used_identity_guess ? ", 已收紧" : "") << "）"
+                             << " | T_trans_norm=" << T_trans_norm << " m"
+                             << " | spatial_distance=" << spatial_distance << " m"
                              << "，跳过该回环因子以保护 ISAM2 状态\033[0m";
-                return;
+                return false;
             }
         }
 
@@ -1170,6 +1445,19 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             optimized_poses = pose_graph_->optimize();
         });
 
+        // 【重置检查】如果优化器执行了"重新开始"回退，需要重置回环相关状态
+        if (pose_graph_->isReset()) {
+            LOG(WARNING) << "[LoopClosureHandler] 优化器已执行\"重新开始\"回退，"
+                         << "历史优化数据已丢失，重置回环计数器";
+            loop_count_.store(0);
+            pose_graph_->clearReset();
+        }
+
+        // 【降级检查】如果优化器进入降级模式，记录警告
+        if (pose_graph_->isDegraded()) {
+            LOG(WARNING) << "[LoopClosureHandler] 优化器已进入降级模式，后续回环优化将被跳过";
+        }
+
         // 8. 回写优化后的位姿，并计算最新关键帧的修正量
         std::map<size_t, Eigen::Isometry3d> old_poses;
         for (const auto& [id, new_pose] : optimized_poses) {
@@ -1180,6 +1468,10 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
         }
 
         double max_correction = 0.0;
+        size_t max_correction_frame_id = 0;  // 记录最大修正量对应的帧 ID
+        double match_correction = 0.0;       // match_id 帧的位姿修正量
+        double query_correction = 0.0;       // query_id 帧的位姿修正量
+        bool has_match_correction = false;
         Eigen::Isometry3d latest_old_pose = Eigen::Isometry3d::Identity();
         Eigen::Isometry3d latest_new_pose = Eigen::Isometry3d::Identity();
         bool has_latest = false;
@@ -1187,8 +1479,17 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             auto it = old_poses.find(id);
             if (it != old_poses.end()) {
                 double correction = (it->second.translation() - new_pose.translation()).norm();
-                max_correction = std::max(max_correction, correction);
+                if (correction > max_correction) {
+                    max_correction = correction;
+                    max_correction_frame_id = id;
+                }
+                // 提取回环帧对的局部修正量
+                if (id == match_id) {
+                    match_correction = correction;
+                    has_match_correction = true;
+                }
                 if (id == query_id) {
+                    query_correction = correction;
                     latest_old_pose = it->second;
                     latest_new_pose = new_pose;
                     has_latest = true;
@@ -1197,123 +1498,119 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             keyframe_manager_->updateKeyframePose(id, new_pose);
         }
 
+        // 计算回环帧对局部修正量（local_correction）
+        // 如果 match_id 不在 optimized_poses 中（已被滑动窗口移除），回退到仅使用 query_correction
+        double local_correction = has_match_correction
+            ? std::max(match_correction, query_correction)
+            : query_correction;
+
         // 9. 将最新关键帧的修正量存储，供前端消费
         if (has_latest && max_correction > 1e-4) {
             Eigen::Isometry3d delta = latest_new_pose * latest_old_pose.inverse();
             LoopCorrection corr;
-            corr.delta_rot = delta.rotation();
+
+            // 【正交化】通过四元数归一化确保 delta_rot 为严格正交矩阵（需求 1.1）
+            Eigen::Matrix3d raw_rot = delta.rotation();
+            corr.delta_rot = Eigen::Quaterniond(raw_rot).normalized().toRotationMatrix();
+
+            // 【诊断】正交化前后 Frobenius 范数差异检查（需求 1.3）
+            double frob_diff = (corr.delta_rot - raw_rot).norm();
+            if (frob_diff > 1e-6) {
+                double det_val = corr.delta_rot.determinant();
+                LOG(WARNING) << "[LoopClosureHandler] " << source_tag
+                             << " delta_rot 非正交性检测: Frobenius差异=" << frob_diff
+                             << " 行列式=" << det_val;
+            }
+
+            // 【行列式安全阀】正交化后行列式仍异常则拒绝修正量（需求 1.2）
+            double det_after = corr.delta_rot.determinant();
+            if (det_after < 1.0 - 1e-6 || det_after > 1.0 + 1e-6) {
+                LOG(WARNING) << "[LoopClosureHandler] " << source_tag
+                             << " 正交化后 delta_rot 行列式异常: det=" << det_after
+                             << "，拒绝修正量并回滚";
+                rollbackOptimization(old_poses, source_tag + " delta_rot 行列式异常");
+                return false;
+            }
+
             corr.delta_pos = delta.translation();
             corr.max_correction = max_correction;
+
+            // 【NaN/Inf 安全阀】优化后唯一的硬性检查，防止数值异常传播
             if (!corr.delta_rot.allFinite() || !corr.delta_pos.allFinite()) {
                 LOG(WARNING) << "[LoopClosureHandler] " << source_tag << " 位姿修正量包含 NaN/Inf，拒绝应用并回滚位姿";
-                // 回滚 KeyframeManager 位姿（上面循环已用 optimized_poses 更新了）
-                for (const auto& [id, old_pose] : old_poses) {
-                    keyframe_manager_->updateKeyframePose(id, old_pose);
-                }
-                // 【ISAM2 因子移除】从贝叶斯树中移除被拒绝的回环因子，避免残留影响
-                pose_graph_->removeLastLoopFactor();
-                // 同步回滚 ISAM2 内部估计
-                pose_graph_->overrideEstimates(old_poses);
-                return;
-            } else if (corr.delta_pos.norm() > effective_max_correction_dist) {
-                LOG(WARNING) << "[LoopClosureHandler] " << source_tag << " 安全阀触发 [delta_pos]: "
-                             << "delta_pos.norm()=" << std::fixed << std::setprecision(4)
-                             << corr.delta_pos.norm() << " m > 阈值 "
-                             << effective_max_correction_dist << " m，拒绝应用并回滚位姿";
-                // 回滚 KeyframeManager 位姿
-                for (const auto& [id, old_pose] : old_poses) {
-                    keyframe_manager_->updateKeyframePose(id, old_pose);
-                }
-                // 【ISAM2 因子移除】从贝叶斯树中移除被拒绝的回环因子，避免残留影响
-                pose_graph_->removeLastLoopFactor();
-                // 【ISAM2 状态一致性修复】同步回滚 ISAM2 内部的 current_estimates_，
-                // 确保后续里程计因子的相对位姿计算与 ISAM2 内部估计一致
-                pose_graph_->overrideEstimates(old_poses);
-                return;
-            } else if (max_correction > effective_max_correction_dist) {
-                LOG(WARNING) << "[LoopClosureHandler] " << source_tag << " 安全阀触发 [max_correction]: "
-                             << "max_correction=" << std::fixed << std::setprecision(4)
-                             << max_correction << " m > 阈值 "
-                             << effective_max_correction_dist << " m"
-                             << "（delta_pos.norm()=" << corr.delta_pos.norm()
-                             << " m 未超阈值），拒绝应用并回滚位姿";
-                // 回滚 KeyframeManager 位姿
-                for (const auto& [id, old_pose] : old_poses) {
-                    keyframe_manager_->updateKeyframePose(id, old_pose);
-                }
-                // 【ISAM2 因子移除】从贝叶斯树中移除被拒绝的回环因子，避免残留影响
-                pose_graph_->removeLastLoopFactor();
-                // 【ISAM2 状态一致性修复】同步回滚 ISAM2 内部的 current_estimates_
-                pose_graph_->overrideEstimates(old_poses);
-                return;
-            } else {
-                corr.valid = true;
-                {
-                    std::lock_guard<std::mutex> lock(correction_mutex_);
-                    if (pending_correction_.valid) {
-                        LOG(WARNING) << "[LoopClosureHandler] 上一次位姿修正量尚未被消费即被覆盖"
-                                     << "（旧修正=" << pending_correction_.delta_pos.norm()
-                                     << " m, 新修正=" << corr.delta_pos.norm() << " m）";
-                    }
-                    pending_correction_ = corr;
-                }
-
-                // 【连续回环处理】（需求 3.4）若上一次 delta 尚未清除（暂缓因子未刷新），先刷新暂缓因子
-                if (has_pending_delta_ && !deferred_odom_factors_.empty()) {
-                    LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
-                                 << " 检测到连续回环: 上一次 delta 尚未清除"
-                                 << "（暂缓因子数=" << deferred_odom_factors_.size()
-                                 << "），先刷新上一次暂缓的里程计因子\033[0m";
-                    flushDeferredOdomFactors();
-                    // 【防御性断言】flush 后暂缓因子队列应为空
-                    LOG_IF(FATAL, !deferred_odom_factors_.empty())
-                        << "[LoopClosureHandler] 断言失败: flushDeferredOdomFactors() 后队列仍有 "
-                        << deferred_odom_factors_.size() << " 个因子未清除";
-                } else if (has_pending_delta_) {
-                    LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
-                                 << " 检测到连续回环: 上一次 delta 尚未清除"
-                                 << "（无暂缓因子），直接重置\033[0m";
-                }
-                has_pending_delta_ = false;  // 重置，准备接收新 delta
-
-                // 【竞态修复】设置修正未消费标志位，阻止后续 processKeyframe 中的 addOdomFactor
-                correction_pending_.store(true);
-
-                // 【竞态修复】将 delta 存储到回环线程专用变量，与 correction_pending_ 解耦
-                // 确保即使前端 consumeCorrection() 清除了 correction_pending_，
-                // 回环线程仍能对"夹缝帧"执行 delta 补偿
-                pending_delta_ = delta;
-                has_pending_delta_ = true;
-
-                // 【竞态修复】对未被优化覆盖的新关键帧执行 delta 补偿
-                // optimized_poses 中的最大 ID 即为优化覆盖的范围上界
-                size_t max_optimized_id = 0;
-                if (!optimized_poses.empty()) {
-                    max_optimized_id = optimized_poses.rbegin()->first;
-                }
-                size_t compensated = keyframe_manager_->applyDeltaCorrection(max_optimized_id, delta);
-                if (compensated > 0) {
-                    LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
-                                 << " Delta 补偿: 补偿了 " << compensated << " 个新关键帧"
-                                 << "（ID > " << max_optimized_id << "）"
-                                 << "，delta_pos=" << std::fixed << std::setprecision(4)
-                                 << corr.delta_pos.norm() << " m\033[0m";
-                }
-
-                // 【边界帧检测】记录 ISAM2 优化覆盖的最大关键帧 ID 和 delta 变换
-                // 用于 processKeyframe() 中检测边界帧并重新对齐位姿
-                // boundary_delta_ 独立于 pending_delta_，不受 has_pending_delta_ 清除影响
-                last_optimized_kf_id_ = max_optimized_id;
-                boundary_delta_ = delta;
-                boundary_query_old_pose_ = latest_old_pose;
-                boundary_query_id_ = query_id;
-                boundary_frame_counter_ = 0;
-                has_boundary_info_ = true;
-
-                LOG(INFO) << "[LoopClosureHandler] " << source_tag << " 位姿修正量已生成: "
-                          << "平移修正=" << corr.delta_pos.norm() << " m, "
-                          << "最大修正=" << max_correction << " m";
+                rollbackOptimization(old_poses, source_tag + " 位姿修正量包含 NaN/Inf");
+                return false;
             }
+
+            // 【安全阀通过】NaN/Inf 检查通过，直接接受优化结果
+            corr.valid = true;
+            {
+                std::lock_guard<std::mutex> lock(correction_mutex_);
+                if (pending_correction_.valid) {
+                    LOG(WARNING) << "[LoopClosureHandler] 上一次位姿修正量尚未被消费即被覆盖"
+                                 << "（旧修正=" << pending_correction_.delta_pos.norm()
+                                 << " m, 新修正=" << corr.delta_pos.norm() << " m）";
+                }
+                pending_correction_ = corr;
+            }
+
+            // 【连续回环处理】（需求 3.4）若上一次 delta 尚未清除（暂缓因子未刷新），先刷新暂缓因子
+            if (has_pending_delta_ && !deferred_odom_factors_.empty()) {
+                LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
+                             << " 检测到连续回环: 上一次 delta 尚未清除"
+                             << "（暂缓因子数=" << deferred_odom_factors_.size()
+                             << "），先刷新上一次暂缓的里程计因子\033[0m";
+                flushDeferredOdomFactors();
+                // 【防御性断言】flush 后暂缓因子队列应为空
+                LOG_IF(FATAL, !deferred_odom_factors_.empty())
+                    << "[LoopClosureHandler] 断言失败: flushDeferredOdomFactors() 后队列仍有 "
+                    << deferred_odom_factors_.size() << " 个因子未清除";
+            } else if (has_pending_delta_) {
+                LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
+                             << " 检测到连续回环: 上一次 delta 尚未清除"
+                             << "（无暂缓因子），直接重置\033[0m";
+            }
+            has_pending_delta_ = false;  // 重置，准备接收新 delta
+
+            // 【竞态修复】设置修正未消费标志位，阻止后续 processKeyframe 中的 addOdomFactor
+            correction_pending_.store(true);
+
+            // 【竞态修复】将 delta 存储到回环线程专用变量，与 correction_pending_ 解耦
+            // 确保即使前端 consumeCorrection() 清除了 correction_pending_，
+            // 回环线程仍能对"夹缝帧"执行 delta 补偿
+            pending_delta_ = delta;
+            has_pending_delta_ = true;
+
+            // 【竞态修复】对未被优化覆盖的新关键帧执行 delta 补偿
+            // optimized_poses 中的最大 ID 即为优化覆盖的范围上界
+            size_t max_optimized_id = 0;
+            if (!optimized_poses.empty()) {
+                max_optimized_id = optimized_poses.rbegin()->first;
+            }
+            size_t compensated = keyframe_manager_->applyDeltaCorrection(max_optimized_id, delta);
+            if (compensated > 0) {
+                LOG(WARNING) << "\033[33m[LoopClosureHandler] " << source_tag
+                             << " Delta 补偿: 补偿了 " << compensated << " 个新关键帧"
+                             << "（ID > " << max_optimized_id << "）"
+                             << "，delta_pos=" << std::fixed << std::setprecision(4)
+                             << corr.delta_pos.norm() << " m\033[0m";
+            }
+
+            // 【边界帧检测】记录 ISAM2 优化覆盖的最大关键帧 ID 和 delta 变换
+            // 用于 processKeyframe() 中检测边界帧并重新对齐位姿
+            // boundary_delta_ 独立于 pending_delta_，不受 has_pending_delta_ 清除影响
+            last_optimized_kf_id_ = max_optimized_id;
+            boundary_delta_ = delta;
+            boundary_query_old_pose_ = latest_old_pose;
+            boundary_query_id_ = query_id;
+            boundary_frame_counter_ = 0;
+            boundary_old_poses_ = old_poses;  // 保存所有被优化帧的旧位姿，供场景C精确查找
+            has_boundary_info_ = true;
+
+            LOG(INFO) << "[LoopClosureHandler] " << source_tag << " 位姿修正量已生成: "
+                      << "平移修正=" << corr.delta_pos.norm() << " m, "
+                      << "最大修正=" << max_correction << " m"
+                      << ", 局部修正=" << local_correction << " m";
         }
 
         // 记录回环边
@@ -1337,8 +1634,14 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
         }
         LOG(INFO) << "  GICP fitness: " << vr.fitness_score
                   << "\n  GICP inliers: " << vr.num_inliers
-                  << "\n  最大位姿修正量: " << std::setprecision(4) << max_correction << " m"
-                  << "\n  安全阀阈值: " << effective_max_correction_dist << " m"
+                  << "\n  GICP overlap: " << std::fixed << std::setprecision(4) << vr.overlap_ratio
+                  << "\n  GICP T_trans_norm: " << std::setprecision(4) << T_trans_norm << " m"
+                  << (vr.used_identity_guess ? " [仅第二次通过]" : "")
+                  << "\n  GICP delta_yaw: " << std::setprecision(2) << delta_yaw_deg << "° (初始=" << (ig_yaw_rad * 180.0 / M_PI) << "°, 配准=" << result_yaw_deg << "°)"
+                  << "\n  局部修正量(local): " << std::setprecision(4) << local_correction << " m"
+                  << " (match=" << match_correction << " m, query=" << query_correction << " m)"
+                  << "\n  最大修正量(global): " << max_correction << " m (帧" << max_correction_frame_id << ")"
+                  << "\n  预检查阈值: " << effective_max_correction_dist << " m"
                   << "\n  累计回环次数: " << loop_count_.load();
 
         // 记录已匹配帧 ID
@@ -1361,8 +1664,14 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             }
             oss << "\n  GICP fitness: " << std::setprecision(4) << vr.fitness_score
                 << "\n  GICP inliers: " << vr.num_inliers
-                << "\n  最大位姿修正量: " << std::setprecision(4) << max_correction << " m"
-                << "\n  安全阀阈值: " << effective_max_correction_dist << " m"
+                << "\n  GICP overlap: " << std::setprecision(4) << vr.overlap_ratio
+                << "\n  GICP T_trans_norm: " << std::setprecision(4) << T_trans_norm << " m"
+                << (vr.used_identity_guess ? " [仅第二次通过]" : "")
+                << "\n  GICP delta_yaw: " << std::setprecision(2) << delta_yaw_deg << "° (初始=" << (ig_yaw_rad * 180.0 / M_PI) << "°, 配准=" << result_yaw_deg << "°)"
+                << "\n  局部修正量(local): " << std::setprecision(4) << local_correction << " m"
+                << " (match=" << match_correction << " m, query=" << query_correction << " m)"
+                << "\n  最大修正量(global): " << max_correction << " m (帧" << max_correction_frame_id << ")"
+                << "\n  预检查阈值: " << effective_max_correction_dist << " m"
                 << "\n  累计回环次数: " << loop_count_.load()
                 << std::endl;
             std::cout << oss.str() << std::flush;
@@ -1381,7 +1690,9 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
                 oss << " | 内点数=" << vr.num_inliers
                     << " (需>=" << config_.gicp_config.min_inliers << ")"
                     << " fitness=" << std::fixed << std::setprecision(4) << vr.fitness_score
-                    << " (需<" << config_.gicp_config.fitness_thresh << ")";
+                    << " (需<" << config_.gicp_config.fitness_thresh << ")"
+                    << " overlap=" << std::setprecision(4) << vr.overlap_ratio
+                    << " (需>=" << config_.gicp_config.min_overlap_ratio << ")";
             }
             oss << " | 初始猜测: 平移=(" << std::fixed << std::setprecision(3)
                 << ig_trans.x() << ", " << ig_trans.y() << ", " << ig_trans.z() << ")"
@@ -1389,7 +1700,9 @@ void LoopClosureHandler::executeLoopVerification(size_t match_id, size_t query_i
             oss << "\033[0m" << std::endl;
             std::cout << oss.str() << std::flush;
         }
+        return false;  // GICP 验证失败
     }
+    return true;  // 回环验证成功并已应用优化
 }
 
 void LoopClosureHandler::pruneStaleLoopEdges() {
@@ -1551,7 +1864,7 @@ void LoopClosureHandler::flushDeferredOdomFactors() {
             // 【非边界帧严重异常跳过】与直接路径行为保持一致：
             // 当非边界帧暂缓因子的相对平移超过 error_thresh（keyframe_dist_thresh × 5.0）时，
             // 标记该帧为无效并跳过该因子，确保 flush 路径与直接路径的异常处理行为一致
-            double error_thresh = config_.keyframe_config.keyframe_dist_thresh * 5.0;
+double error_thresh = config_.keyframe_config.keyframe_dist_thresh * config_.odom_error_multiplier;
             if (rel_trans > error_thresh) {
                 LOG(ERROR) << "[LoopClosureHandler] flush 路径暂缓因子相对平移严重异常: "
                            << deferred.from_id << " -> " << deferred.to_id
@@ -1559,7 +1872,7 @@ void LoopClosureHandler::flushDeferredOdomFactors() {
                            << " (阈值=" << error_thresh << " m)"
                            << " needs_delta_correction=" << (deferred.needs_delta_correction ? "true" : "false")
                            << "，标记帧 " << deferred.to_id << " 为无效帧并跳过里程计因子";
-                pose_graph_->ensureInitialValue(deferred.to_id, to_pose);
+                // 【修复】不再调用 ensureInitialValue()，避免注入无因子约束的欠约束变量到 ISAM2
                 keyframe_manager_->markKeyframeInvalid(deferred.to_id);
                 continue;  // 严重异常，跳过该因子
             }

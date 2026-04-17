@@ -140,10 +140,25 @@ void KILO::applyLoopCorrection(const LoopCorrection& correction, const CloudPtr&
     double grav_norm_before = state.grav_.norm();
     state.grav_ = correction.delta_rot * state.grav_;
     double grav_norm_after = state.grav_.norm();
-    LOG(INFO) << "[KILO] 重力向量已同步旋转: "
-              << "修正前模长=" << grav_norm_before
-              << ", 修正后模长=" << grav_norm_after
-              << ", 模长变化=" << std::abs(grav_norm_after - grav_norm_before);
+
+    // 1.2 防御性兜底：立即执行重力约束检查，防止异常重力状态持续多帧
+    eskf_->enforceGravityConstraint();
+
+    double grav_norm_corrected = state.grav_.norm();
+    double grav_change_ratio = std::abs(grav_norm_after - grav_norm_before) / grav_norm_before;
+    if (grav_change_ratio > 0.01) {
+        LOG(WARNING) << "[KILO] 重力向量模长异常变化: "
+                     << "修正前模长=" << grav_norm_before
+                     << ", 旋转后模长=" << grav_norm_after
+                     << ", 约束后模长=" << grav_norm_corrected
+                     << ", 模长变化=" << std::abs(grav_norm_after - grav_norm_before)
+                     << " (" << grav_change_ratio * 100.0 << "%)";
+    } else {
+        LOG(INFO) << "[KILO] 重力向量已同步旋转: "
+                  << "修正前模长=" << grav_norm_before
+                  << ", 修正后模长=" << grav_norm_after
+                  << ", 模长变化=" << std::abs(grav_norm_after - grav_norm_before);
+    }
 
     // 2. 缩小位置和旋转的协方差，反映回环约束带来的确定性提升
     constexpr double kCovShrinkFactor = 0.5;  // 协方差缩小为原来的 50%

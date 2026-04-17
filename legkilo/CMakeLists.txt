@@ -130,7 +130,24 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/feature_computer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/terrain_classifier.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/elevation_grid.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/elevation_map.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/traversability_analyzer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/occupancy_grid_projector.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/src/frame_accumulator.cpp
 )
+
+# Patchwork++ 静态库（地面分割算法）
+set(PATCHWORKPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/third_party/patchwork-plusplus/cpp/patchworkpp)
+if(EXISTS ${PATCHWORKPP_DIR}/src/patchworkpp.cpp)
+  add_library(patchworkpp_legkilo STATIC
+    ${PATCHWORKPP_DIR}/src/patchworkpp.cpp
+  )
+  target_include_directories(patchworkpp_legkilo PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/third_party/patchwork-plusplus/cpp/patchworkpp/include
+  )
+  target_link_libraries(patchworkpp_legkilo Eigen3::Eigen)
+  set_target_properties(patchworkpp_legkilo PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 
 add_library(${PROJECT_NAME} ${SOURCES})
 target_include_directories(${PROJECT_NAME}
@@ -145,6 +162,8 @@ target_include_directories(${PROJECT_NAME}
     ${Glog_INCLUDE_DIRS}
     # Terrain extractor headers
     ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/traversable_terrain_extractor/include
+    # Patchwork++ headers
+    ${CMAKE_CURRENT_SOURCE_DIR}/../terrain_extractor-main/third_party/patchwork-plusplus/cpp/patchworkpp/include
 )
 if(GTSAM_FOUND)
   target_include_directories(${PROJECT_NAME} PUBLIC ${GTSAM_INCLUDE_DIR})
@@ -163,6 +182,9 @@ target_link_libraries(${PROJECT_NAME}
     gflags
     small_gicp::small_gicp
 )
+if(TARGET patchworkpp_legkilo)
+  target_link_libraries(${PROJECT_NAME} patchworkpp_legkilo)
+endif()
 if(GTSAM_FOUND)
   target_link_libraries(${PROJECT_NAME} gtsam)
 endif()

@@ -97,14 +97,14 @@ class ESKF {
     void updateByImu(ObsShared& obs_shared);
     void updateByKinImu(ObsShared& obs_shared);
 
+    /// 重力向量模约束：防止重力向量模长偏离标称值9.81过大
+    void enforceGravityConstraint();
+
    private:
     ESKF() = default;
 
     /// 协方差矩阵数值稳定性保护：对称化、对角元素钳位、NaN/Inf检测与重置
     void ensureCovStability();
-
-    /// 重力向量模约束：防止重力向量模长偏离标称值9.81过大
-    void enforceGravityConstraint();
 
     Config config_;
     State state_;

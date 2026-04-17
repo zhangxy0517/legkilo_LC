@@ -110,6 +110,13 @@ class KeyframeManager {
     /// @return (关键帧ID, 位置) 的列表
     std::vector<std::pair<size_t, Eigen::Vector3d>> getAllKeyframeIdPositions() const;
 
+    /// @brief 获取指定帧前后各 N 帧的关键帧列表（用于 GICP Dense 模式点云合并）
+    /// @param center_id 中心关键帧 ID
+    /// @param n 前后各取的帧数
+    /// @return 以 center_id 为中心、前后各 n 帧的关键帧副本列表（含 center 帧自身），按 ID 升序排列。
+    ///         若 center_id 不存在则返回空列表；前后不足 n 帧时返回实际可用帧
+    std::vector<Keyframe> getNearbyKeyframes(size_t center_id, int n) const;
+
     /// @brief 邻近搜索结果
     struct NearestKeyframeResult {
         size_t id;          ///< 最近邻关键帧 ID
@@ -126,13 +133,16 @@ class KeyframeManager {
     /// @param position 查询位置（世界坐标系）
     /// @param radius 搜索半径 (m)，仅考虑距离 ≤ radius 的关键帧
     /// @param skip_ids 需要跳过的关键帧 ID 集合（如已匹配的帧）
-    /// @param skip_recent_n 跳过最近 N 帧，避免将时间上相邻的帧误判为回环
+    /// @param query_id 当前查询帧的关键帧 ID
+    /// @param skip_recent 跳过最近 N 帧，仅搜索 ID ≤ query_id - skip_recent 的关键帧，
+    ///        与 ISC 通道基于 ID 的跳过语义一致，避免滑动窗口移除导致的偏差
     /// @return 距离最近的满足条件的关键帧 ID 和距离，若无满足条件的则返回 std::nullopt
     std::optional<NearestKeyframeResult> findNearestKeyframe(
         const Eigen::Vector3d& position,
         double radius,
         const std::unordered_set<size_t>& skip_ids,
-        int skip_recent_n) const;
+        size_t query_id,
+        int skip_recent) const;
 
    private:
     /// @brief 计算两个位姿之间的平移距离

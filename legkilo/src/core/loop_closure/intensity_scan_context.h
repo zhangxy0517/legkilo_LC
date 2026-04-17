@@ -93,9 +93,12 @@ class IntensityScanContext {
                            int& best_shift, double& best_h_dist, double& best_i_dist) const;
 
     /// @brief 计算两个矩阵在给定列移位下的余弦距离（向量化版本，使用预计算缓存）
+    /// @param valid_mask1 desc1 的有效列掩码（两通道 norm 均 > 1e-6 的列）
+    /// @param valid_mask2 desc2 的有效列掩码（未移位，函数内部会根据 shift 做移位对齐）
     double columnShiftDistance(const Eigen::MatrixXd& m1, const Eigen::MatrixXd& m2, int shift,
                                const Eigen::VectorXd& col_norms1, const Eigen::VectorXd& col_norms2,
-                               const std::vector<bool>& valid_mask) const;
+                               const std::vector<bool>& valid_mask1,
+                               const std::vector<bool>& valid_mask2) const;
 
     /// @brief 计算描述符的预计算缓存数据
     ISCDescriptorCache computeCache(const ISCDescriptor& desc) const;

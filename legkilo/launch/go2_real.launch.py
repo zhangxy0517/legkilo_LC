@@ -29,12 +29,15 @@ def generate_launch_description():
         # robot_description = ''
     
     # Legkilo node
+    # sigterm_timeout / sigkill_timeout：给离线地形提取等析构操作留足时间
     legkilo_node = Node(
         package='legkilo',
         executable='legkilo_node',
         name='legkilo_node',
         output='screen',
         arguments=['--config_file', LaunchConfiguration('config_file')],
+        sigterm_timeout='30',
+        sigkill_timeout='60',
     )
     
     # # Robot state publisher node

@@ -41,12 +41,28 @@ class TrajectorySaver {
     }
 
     ~TrajectorySaver() {
-        // 当回调有效时，使用关键帧最终位姿重写轨迹文件；否则使用现有逻辑
-        if (get_all_keyframes_cb_) {
+        // 当回调有效且未通过 runRewrite() 显式执行过时，使用关键帧最终位姿重写轨迹文件
+        if (!rewrite_done_ && get_all_keyframes_cb_) {
             rewriteFromKeyframes();
         }
         flush();
         if (ofs_.is_open()) { ofs_.close(); }
+    }
+
+    /**
+     * @brief 显式执行关键帧轨迹重写（应在析构前由外部调用）
+     *
+     * 支持接收外部传入的异常帧 ID 集合，避免重复检测。
+     * 调用后会设置标志位，析构函数不会重复执行。
+     *
+     * @param external_outlier_ids 外部传入的异常帧 ID 集合，nullptr 表示内部自行检测
+     */
+    void runRewrite(const std::unordered_set<size_t>* external_outlier_ids = nullptr) {
+        if (rewrite_done_) return;
+        if (get_all_keyframes_cb_) {
+            rewriteFromKeyframes(external_outlier_ids);
+        }
+        rewrite_done_ = true;
     }
 
     /**
@@ -56,6 +72,15 @@ class TrajectorySaver {
     void setKeyframeCallback(std::function<std::vector<Keyframe>()> cb) {
         std::lock_guard<std::mutex> lk(mutex_);
         get_all_keyframes_cb_ = std::move(cb);
+    }
+
+    /**
+     * @brief 设置全局外参矩阵，仅在保存轨迹时施加变换
+     * @param T 全局外参矩阵（4×4 齐次变换）
+     */
+    void setGlobalExtrinsic(const Eigen::Isometry3d& T) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        global_extrinsic_ = T;
     }
 
     /**
@@ -157,10 +182,20 @@ class TrajectorySaver {
 
     // 关键帧回调函数（回环检测启用时设置）
     std::function<std::vector<Keyframe>()> get_all_keyframes_cb_;
+    bool rewrite_done_ = false;  // 标记是否已通过 runRewrite() 显式执行过重写
 
     // 异常帧过滤参数
     bool outlier_filter_enable_ = false;
     double outlier_dist_thresh_ = 2.5;  ///< 默认阈值 (m)
+
+    // 全局外参矩阵：仅在保存轨迹时施加，用于 Z 轴对齐
+    Eigen::Isometry3d global_extrinsic_ = Eigen::Isometry3d::Identity();
+
+    /// 判断全局外参是否为单位矩阵
+    bool isGlobalExtrinsicIdentity() const {
+        return global_extrinsic_.rotation().isIdentity(1e-9) &&
+               global_extrinsic_.translation().isZero(1e-9);
+    }
 
     // 轨迹缓存：用于回环修正后重写文件
     struct TrajEntry {
@@ -176,7 +211,7 @@ class TrajectorySaver {
      *
      * 获取所有关键帧，按时间戳排序，使用每个关键帧的最终位姿重写 TUM 格式轨迹文件。
      */
-    void rewriteFromKeyframes() {
+    void rewriteFromKeyframes(const std::unordered_set<size_t>* external_outlier_ids = nullptr) {
         auto keyframes = get_all_keyframes_cb_();
         if (keyframes.empty()) {
             LOG(WARNING) << "\033[33m[TrajectorySaver] 关键帧回调返回空列表，回退到现有轨迹保存逻辑\033[0m";
@@ -189,9 +224,11 @@ class TrajectorySaver {
                       return a.timestamp < b.timestamp;
                   });
 
-        // 异常帧检测
+        // 异常帧检测：优先使用外部传入的结果，否则内部自行检测
         std::unordered_set<size_t> outlier_ids;
-        if (outlier_filter_enable_) {
+        if (external_outlier_ids) {
+            outlier_ids = *external_outlier_ids;
+        } else if (outlier_filter_enable_) {
             outlier_ids = detectOutlierKeyframes(keyframes, outlier_dist_thresh_);
         }
 
@@ -223,8 +260,10 @@ class TrajectorySaver {
             if (!outlier_ids.empty() && outlier_ids.count(kf.id)) {
                 continue;
             }
-            Eigen::Quaterniond q(kf.pose.rotation());
-            Eigen::Vector3d pos = kf.pose.translation();
+            // 施加全局外参变换
+            Eigen::Isometry3d pose_transformed = global_extrinsic_ * kf.pose;
+            Eigen::Quaterniond q(pose_transformed.rotation());
+            Eigen::Vector3d pos = pose_transformed.translation();
             ofs_ << std::fixed << std::setprecision(9)
                  << kf.timestamp << " "
                  << pos.x() << " " << pos.y() << " " << pos.z() << " "
@@ -238,7 +277,8 @@ class TrajectorySaver {
                   << "\n  无效帧(is_invalid): " << invalid_count
                   << "\n  异常帧(outlier_filter): " << outlier_ids.size()
                   << "\n  实际写入帧: " << written_count
-                  << "\n  保存路径: " << filepath_;
+                  << "\n  保存路径: " << filepath_
+                  << (isGlobalExtrinsicIdentity() ? "" : "\n  已施加全局外参变换");
     }
 };
 

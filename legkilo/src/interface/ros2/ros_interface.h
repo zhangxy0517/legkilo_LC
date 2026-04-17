@@ -10,9 +10,11 @@
 #include "common/eigen_types.hpp"
 #include "common/ply_saver.hpp"
 #include "common/terrain_ply_saver.hpp"
+#include "common/terrain_online_processor.hpp"
 #include "common/pcl_types.h"
 #include "common/sensor_types.hpp"
 #include "common/trajectory_saver.hpp"
+#include "common/keyframe_outlier_filter.hpp"
 #include "common/async_io_worker.hpp"
 #include "interface/ros2/options.h"
 
@@ -26,6 +28,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -119,11 +122,25 @@ class RosInterface : public rclcpp::Node {
     std::unique_ptr<TrajectorySaver> traj_saver_;
     std::unique_ptr<PlySaver> ply_saver_;
     std::unique_ptr<TerrainPlySaver> terrain_ply_saver_;
+    std::unique_ptr<TerrainOnlineProcessor> terrain_online_processor_;  ///< 在线地形提取处理器
+    std::string terrain_extract_mode_ = "offline";  ///< 地形提取模式: "online"/"offline"/"both"
+    TerrainExtractConfig terrain_extract_config_;    ///< 地形提取配置（供在线模式使用）
+    bool terrain_debug_mode_ = false;               ///< 地形提取调试模式
+
+    // 在线地形提取 ROS2 发布者
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_terrain_grid_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_ground_cloud_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_elevation_map_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_terrain_traversability_map_;
+
     std::unique_ptr<AsyncIOWorker> async_io_worker_;  // 异步 I/O 工作线程
 
 #ifdef HAS_GTSAM
     std::unique_ptr<LoopClosureHandler> loop_closure_handler_;
     bool loop_closure_enable_ = true;
+    // 异常帧过滤参数（供析构时统一检测使用）
+    bool outlier_filter_enable_ = true;
+    double outlier_dist_thresh_ = 2.5;
     // 前端回环推送预筛选：避免每帧都执行点云深拷贝和队列推送
     Eigen::Isometry3d last_loop_push_pose_ = Eigen::Isometry3d::Identity();
     bool has_loop_push_pose_ = false;
@@ -170,6 +187,9 @@ class RosInterface : public rclcpp::Node {
     bool gap_detected_ = false;             // 中断事件已标记
     int gap_drop_thresh_ = 2;               // 触发中断事件的连续丢弃帧数阈值（从配置文件加载）
     bool gap_recovery_rebuild_enable_ = true; // 中断恢复后是否启用地图补充（从配置文件加载）
+
+    // 全局外参矩阵：仅在保存轨迹和点云时施加，用于 Z 轴对齐
+    Eigen::Isometry3d global_extrinsic_ = Eigen::Isometry3d::Identity();
 };
 
 }  // namespace legkilo

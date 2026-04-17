@@ -18,6 +18,8 @@
 #include <glog/logging.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/ply_io.h>
+
+#include "common/safe_voxel_grid.hpp"
 #include <boost/filesystem.hpp>
 #include <Eigen/Core>
 
@@ -77,6 +79,20 @@ class PlySaver {
     };
 
     /**
+     * @brief 设置外部传入的异常帧 ID 集合，供 workerLoop 停止时使用
+     *
+     * 在析构前调用此方法，workerLoop 在停止时会使用此集合而非内部检测。
+     * 这样可以避免重复检测，同时保持 workerLoop 的线程安全设计。
+     *
+     * @param outlier_ids 外部传入的异常帧 ID 集合
+     */
+    void setExternalOutlierIds(const std::unordered_set<size_t>& outlier_ids) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        external_outlier_ids_ = outlier_ids;
+        has_external_outlier_ids_ = true;
+    }
+
+    /**
      * @brief 设置关键帧回调函数，用于析构时获取全量关键帧数据进行逐帧重建
      * @param cb 回调函数，返回所有关键帧的深拷贝
      */
@@ -84,6 +100,15 @@ class PlySaver {
         std::lock_guard<std::mutex> lk(mutex_);
         get_all_keyframes_cb_ = std::move(cb);
         use_keyframe_rebuild_ = true;
+    }
+
+    /**
+     * @brief 设置全局外参矩阵，仅在保存点云时施加变换
+     * @param T 全局外参矩阵（4×4 齐次变换）
+     */
+    void setGlobalExtrinsic(const Eigen::Isometry3d& T) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        global_extrinsic_ = T;
     }
 
     /**
@@ -240,7 +265,12 @@ class PlySaver {
                 std::lock_guard<std::mutex> lk(mutex_);
                 // 当回调有效时，使用关键帧最终位姿逐帧重建；否则使用累积的 global_map_
                 if (get_all_keyframes_cb_) {
-                    rebuildFromKeyframes();
+                    // 如果外部设置了 outlier_ids，传递给 rebuildFromKeyframes
+                    if (has_external_outlier_ids_) {
+                        rebuildFromKeyframes(&external_outlier_ids_);
+                    } else {
+                        rebuildFromKeyframes();
+                    }
                 } else {
                     downsampleAndSave();
                 }
@@ -292,13 +322,11 @@ class PlySaver {
             }
         }
 
-        // 体素降采样
+        // 体素降采样（带溢出保护）
         PointCloudType cloud_ds;
-        pcl::VoxelGrid<PointType> vg;
-        vg.setLeafSize(static_cast<float>(voxel_leaf_size_), static_cast<float>(voxel_leaf_size_),
-                       static_cast<float>(voxel_leaf_size_));
-        vg.setInputCloud(global_map_);
-        vg.filter(cloud_ds);
+        safeVoxelGridFilter<PointType>(
+            global_map_, cloud_ds,
+            static_cast<float>(voxel_leaf_size_), "PlySaver");
 
         // 保存为单个完整场景 PLY 文件
         const std::string filepath = (fs::path(output_dir_) / "full_scene.ply").string();
@@ -323,7 +351,7 @@ class PlySaver {
      * 累积后体素降采样保存为 full_scene.ply。
      * 确保 XYZ 刚体变换、法向量仅旋转、强度和曲率保持不变。
      */
-    void rebuildFromKeyframes() {
+    void rebuildFromKeyframes(const std::unordered_set<size_t>* external_outlier_ids = nullptr) {
         auto keyframes = get_all_keyframes_cb_();
         if (keyframes.empty()) {
             LOG(WARNING) << "\033[33m[PlySaver] 关键帧回调返回空列表，回退到累积点云保存\033[0m";
@@ -331,9 +359,11 @@ class PlySaver {
             return;
         }
 
-        // 异常帧检测
+        // 异常帧检测：优先使用外部传入的结果，否则内部自行检测
         std::unordered_set<size_t> outlier_ids;
-        if (outlier_filter_enable_) {
+        if (external_outlier_ids) {
+            outlier_ids = *external_outlier_ids;
+        } else if (outlier_filter_enable_) {
             outlier_ids = detectOutlierKeyframes(keyframes, outlier_dist_thresh_);
         }
 
@@ -371,8 +401,9 @@ class PlySaver {
             if (!kf.cloud_local || kf.cloud_local->empty()) continue;
             has_valid_cloud = true;
 
-            const Eigen::Matrix3d rot = kf.pose.rotation();
-            const Eigen::Vector3d trans = kf.pose.translation();
+            const Eigen::Isometry3d pose_ext = global_extrinsic_ * kf.pose;
+            const Eigen::Matrix3d rot = pose_ext.rotation();
+            const Eigen::Vector3d trans = pose_ext.translation();
             const size_t n = kf.cloud_local->points.size();
 
             // 临时缓冲区，用于存放变换后的点
@@ -433,13 +464,11 @@ class PlySaver {
         rebuilt_map->height = 1;
         rebuilt_map->is_dense = false;
 
-        // 体素降采样
+        // 体素降采样（带溢出保护）
         PointCloudType cloud_ds;
-        pcl::VoxelGrid<PointType> vg;
-        vg.setLeafSize(static_cast<float>(voxel_leaf_size_), static_cast<float>(voxel_leaf_size_),
-                       static_cast<float>(voxel_leaf_size_));
-        vg.setInputCloud(rebuilt_map);
-        vg.filter(cloud_ds);
+        safeVoxelGridFilter<PointType>(
+            rebuilt_map, cloud_ds,
+            static_cast<float>(voxel_leaf_size_), "PlySaver");
 
         // 保存为 PLY 文件
         const std::string filepath = (fs::path(output_dir_) / "full_scene.ply").string();
@@ -459,7 +488,8 @@ class PlySaver {
             LOG(INFO) << "\033[32m[PlySaver] 基于关键帧最终位姿重建完成:\033[0m"
                       << "\n  关键帧总数: " << keyframes.size()
                       << "\n  无效帧(is_invalid): " << skipped_invalid
-                      << "\n  异常帧(outlier_filter): " << skipped_outliers
+                      << "\n  异常帧(outlier_filter): " << outlier_ids.size()
+                      << " (实际跳过: " << skipped_outliers << ")"
                       << "\n  实际使用帧: " << (keyframes.size() - skipped_invalid - skipped_outliers)
                       << "\n  重建耗时: " << std::fixed << std::setprecision(2) << elapsed_sec << " s"
                       << "\n  累积点数: " << total_points
@@ -467,7 +497,9 @@ class PlySaver {
                       << "\n  NaN/Inf 过滤点数: " << nan_inf_count
                       << "\n  保存路径: " << filepath;
             LOG(INFO) << "\033[32m[PlySaver] 保存模式: 关键帧重建，有效分辨率: "
-                      << effective_resolution << "m\033[0m";
+                      << effective_resolution << "m"
+                      << (isGlobalExtrinsicIdentity() ? "" : "，已施加全局外参变换")
+                      << "\033[0m";
         }
 
         // 释放内存
@@ -488,6 +520,17 @@ class PlySaver {
     // 异常帧过滤参数
     bool outlier_filter_enable_ = false;
     double outlier_dist_thresh_ = 2.5;  ///< 默认阈值 (m)
+    std::unordered_set<size_t> external_outlier_ids_;  ///< 外部传入的异常帧 ID 集合
+    bool has_external_outlier_ids_ = false;            ///< 是否已设置外部异常帧 ID
+
+    // 全局外参矩阵：仅在保存点云时施加，用于 Z 轴对齐
+    Eigen::Isometry3d global_extrinsic_ = Eigen::Isometry3d::Identity();
+
+    /// 判断全局外参是否为单位矩阵
+    bool isGlobalExtrinsicIdentity() const {
+        return global_extrinsic_.rotation().isIdentity(1e-9) &&
+               global_extrinsic_.translation().isZero(1e-9);
+    }
 
     // 线程相关
     std::thread worker_;

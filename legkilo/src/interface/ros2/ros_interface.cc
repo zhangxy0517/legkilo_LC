@@ -32,7 +32,13 @@ RosInterface::RosInterface(const rclcpp::NodeOptions& options)
     pub_pointcloud_world_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", qos);
     pub_pointcloud_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", qos);
     pub_loop_markers_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/loop_closure_markers", qos);
-    
+
+    // 在线地形提取话题
+    pub_terrain_grid_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/terrain/occupancy_grid", qos);
+    pub_terrain_ground_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/terrain/ground_cloud", qos);
+    pub_terrain_elevation_map_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/terrain/elevation_map", qos);
+    pub_terrain_traversability_map_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/terrain/traversability_map", qos);
+
     if (pub_joint_tf_enable_) {
         pub_joint_state_ = this->create_publisher<sensor_msgs::msg::JointState>("/joint_states", qos);
     }
@@ -74,17 +80,41 @@ RosInterface::~RosInterface() {
     // ④ 显式销毁保存器，确保在 glog 等资源释放之前完成文件写入
     //    保存器析构时会通过回调访问 loop_closure_handler_ 获取关键帧数据，
     //    因此必须在 loop_closure_handler_ 销毁之前执行
+    // ③.5 停止在线地形提取处理器（在保存器之前销毁，避免回调访问已释放资源）
+    if (terrain_online_processor_) {
+        LOG(INFO) << "Stopping terrain online processor...";
+        terrain_online_processor_.reset();
+        LOG(INFO) << "Terrain online processor destroyed.";
+    }
+
+    // ④.1 统一执行一次异常帧检测，将结果分发给所有保存组件
+    //      避免三个 Saver 各自独立检测导致重复日志和不一致
+    std::unordered_set<size_t> shared_outlier_ids;
+#ifdef HAS_GTSAM
+    if (loop_closure_handler_ && outlier_filter_enable_) {
+        auto keyframes = loop_closure_handler_->getAllKeyframes();
+        if (!keyframes.empty()) {
+            shared_outlier_ids = detectOutlierKeyframes(keyframes, outlier_dist_thresh_);
+        }
+    }
+#endif
+
+    // ④.2 将统一检测结果分发给各 Saver，然后显式执行保存
     if (ply_saver_) {
         LOG(INFO) << "Flushing PLY saver...";
+        ply_saver_->setExternalOutlierIds(shared_outlier_ids);
         ply_saver_.reset();
         LOG(INFO) << "PLY saver destroyed.";
     }
     if (terrain_ply_saver_) {
+        LOG(INFO) << "Running offline terrain extraction before shutdown...";
+        terrain_ply_saver_->runExtraction(&shared_outlier_ids);
         LOG(INFO) << "Flushing Terrain PLY saver...";
         terrain_ply_saver_.reset();
         LOG(INFO) << "Terrain PLY saver destroyed.";
     }
     if (traj_saver_) {
+        traj_saver_->runRewrite(&shared_outlier_ids);
         traj_saver_.reset();
     }
 
@@ -162,6 +192,36 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
     bool log_timing_enable = yaml_helper.get<bool>("log_timing_enable", false);
     Timer::setLogTimingEnable(log_timing_enable);
 
+    // 解析全局外参矩阵（仅在保存轨迹和点云时施加，用于 Z 轴对齐）
+    {
+        auto ge_R = yaml_helper.get<std::vector<double>>("global_extrinsic_R", {1,0,0,0,1,0,0,0,1});
+        auto ge_T = yaml_helper.get<std::vector<double>>("global_extrinsic_T", {0,0,0});
+        if (ge_R.size() != 9) {
+            LOG(WARNING) << "[RosInterface] global_extrinsic_R 元素数量不为9，使用单位矩阵";
+            ge_R = {1,0,0,0,1,0,0,0,1};
+        }
+        if (ge_T.size() != 3) {
+            LOG(WARNING) << "[RosInterface] global_extrinsic_T 元素数量不为3，使用零向量";
+            ge_T = {0,0,0};
+        }
+        Eigen::Matrix3d R;
+        R << ge_R[0], ge_R[1], ge_R[2],
+             ge_R[3], ge_R[4], ge_R[5],
+             ge_R[6], ge_R[7], ge_R[8];
+        Eigen::Vector3d T(ge_T[0], ge_T[1], ge_T[2]);
+        global_extrinsic_ = Eigen::Isometry3d::Identity();
+        global_extrinsic_.linear() = R;
+        global_extrinsic_.translation() = T;
+
+        bool is_identity = R.isIdentity(1e-9) && T.isZero(1e-9);
+        if (is_identity) {
+            LOG(INFO) << "[RosInterface] 全局外参: 单位矩阵（未配置）";
+        } else {
+            LOG(INFO) << "[RosInterface] 全局外参 R:\n" << R;
+            LOG(INFO) << "[RosInterface] 全局外参 T: " << T.transpose();
+        }
+    }
+
     const bool save_traj_enable = yaml_helper.get<bool>("save_traj_enable", false);
     if (save_traj_enable) { traj_saver_ = std::make_unique<TrajectorySaver>(); }
 
@@ -177,6 +237,7 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
     if (terrain_extract_enable) {
         TerrainExtractConfig tc;
         tc.enable = true;
+        tc.terrain_extract_mode = yaml_helper.get<std::string>("terrain_extract.terrain_extract_mode", "offline");
         tc.voxel_size = yaml_helper.get<double>("terrain_extract.voxel_size", 0.1);
         tc.enable_sor = yaml_helper.get<bool>("terrain_extract.enable_sor", true);
         tc.sor_mean_k = yaml_helper.get<int>("terrain_extract.sor_mean_k", 10);
@@ -203,10 +264,162 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
         tc.ramps_traversable = yaml_helper.get<bool>("terrain_extract.ramps_traversable", true);
         tc.min_observations = yaml_helper.get<int>("terrain_extract.min_observations", 1);
         tc.save_traversable_only = yaml_helper.get<bool>("terrain_extract.save_traversable_only", true);
-        tc.save_voxel_size = yaml_helper.get<double>("terrain_extract.save_voxel_size", 0.1);
-        terrain_ply_saver_ = std::make_unique<TerrainPlySaver>(tc);
-        LOG(INFO) << "[RosInterface] 地形提取保存器已初始化";
+        tc.save_voxel_size = yaml_helper.get<double>("terrain_extract.save_voxel_size", 0.0);
+        tc.terrain_ground_voxel_size = yaml_helper.get<double>("terrain_extract.terrain_ground_voxel_size", 0.05);
+
+        // 新版 Pipeline 参数
+        tc.use_new_pipeline = yaml_helper.get<bool>("terrain_extract.use_new_pipeline", true);
+        tc.ground_seg_method = yaml_helper.get<std::string>("terrain_extract.ground_seg_method", "patchwork_pp");
+        // Patchwork++ 参数
+        tc.pp_sensor_height = yaml_helper.get<double>("terrain_extract.pp_sensor_height", 0.3);
+        tc.pp_enable_RNR = yaml_helper.get<bool>("terrain_extract.pp_enable_RNR", true);
+        tc.pp_enable_RVPF = yaml_helper.get<bool>("terrain_extract.pp_enable_RVPF", true);
+        tc.pp_enable_TGR = yaml_helper.get<bool>("terrain_extract.pp_enable_TGR", true);
+        tc.pp_max_range = yaml_helper.get<double>("terrain_extract.pp_max_range", 80.0);
+        tc.pp_min_range = yaml_helper.get<double>("terrain_extract.pp_min_range", 0.5);
+        // 高程图参数
+        tc.elevation_map_size = yaml_helper.get<double>("terrain_extract.elevation_map_size", 100.0);
+        tc.elevation_map_resolution = yaml_helper.get<double>("terrain_extract.elevation_map_resolution", 0.1);
+        tc.elevation_ema_alpha = yaml_helper.get<double>("terrain_extract.elevation_ema_alpha", 0.3);
+        tc.elevation_confidence_decay = yaml_helper.get<double>("terrain_extract.elevation_confidence_decay", 0.95);
+        // 可通行性参数
+        tc.terrain_type = yaml_helper.get<std::string>("terrain_extract.terrain_type", "outdoor");
+        tc.trav_max_slope_deg = yaml_helper.get<double>("terrain_extract.max_slope_deg", 30.0);
+        tc.trav_max_roughness = yaml_helper.get<double>("terrain_extract.max_roughness", 0.05);
+        tc.trav_max_step_height = yaml_helper.get<double>("terrain_extract.max_step_height", 0.15);
+        tc.trav_min_points_per_cell = yaml_helper.get<int>("terrain_extract.min_points_per_cell", 3);
+        tc.trav_enable_conditional = yaml_helper.get<bool>("terrain_extract.enable_conditional", true);
+
+        // 地面点高度过滤参数
+        tc.ground_height_filter_enable = yaml_helper.get<bool>("terrain_extract.ground_height_filter_enable", true);
+        tc.ground_height_filter_k = yaml_helper.get<int>("terrain_extract.ground_height_filter_k", 20);
+        tc.ground_height_filter_std_mult = yaml_helper.get<double>("terrain_extract.ground_height_filter_std_mult", 2.0);
+
+        // 高程图后处理参数
+        tc.fill_hole_iterations = yaml_helper.get<int>("terrain_extract.fill_hole_iterations", 3);
+        tc.fill_hole_min_neighbors = yaml_helper.get<int>("terrain_extract.fill_hole_min_neighbors", 3);
+        tc.median_filter_kernel = yaml_helper.get<int>("terrain_extract.median_filter_kernel", 3);
+        tc.fill_max_height_diff = yaml_helper.get<double>("terrain_extract.fill_max_height_diff", 0.3);
+
+        // 存储地形提取模式，供在线模式使用
+        terrain_extract_mode_ = tc.terrain_extract_mode;
+        terrain_extract_config_ = tc;
+
+        // 根据模式决定是否创建离线保存器
+        if (tc.terrain_extract_mode == "offline" || tc.terrain_extract_mode == "both") {
+            terrain_ply_saver_ = std::make_unique<TerrainPlySaver>(tc);
+            LOG(INFO) << "[RosInterface] 离线地形提取保存器已初始化";
+        }
+
+        // 在线模式：创建 TerrainOnlineProcessor 并启动工作线程
+        if (tc.terrain_extract_mode == "online" || tc.terrain_extract_mode == "both") {
+            terrain_debug_mode_ = yaml_helper.get<bool>("terrain_extract.debug_mode", false);
+            terrain_online_processor_ = std::make_unique<TerrainOnlineProcessor>(tc);
+            terrain_online_processor_->setDebugMode(terrain_debug_mode_);
+
+            // 设置结果回调：在工作线程中发布 ROS2 话题
+            terrain_online_processor_->setResultCallback(
+                [this](const nav_msgs::msg::OccupancyGrid& grid,
+                       const pcl::PointCloud<pcl::PointXYZI>::Ptr& ground_cloud,
+                       const traversable_terrain::TraversabilityResult& trav_result) {
+                    // 发布 OccupancyGrid
+                    if (pub_terrain_grid_) {
+                        pub_terrain_grid_->publish(grid);
+                    }
+
+                    // 调试模式：发布地面点云
+                    if (terrain_debug_mode_ && pub_terrain_ground_cloud_ && ground_cloud && !ground_cloud->empty()) {
+                        sensor_msgs::msg::PointCloud2 cloud_msg;
+                        pcl::toROSMsg(*ground_cloud, cloud_msg);
+                        cloud_msg.header.frame_id = "map";
+                        cloud_msg.header.stamp = grid.header.stamp;
+                        pub_terrain_ground_cloud_->publish(cloud_msg);
+                    }
+
+                    // 调试模式：发布可通行性地图（高度着色点云）
+                    if (terrain_debug_mode_ && pub_terrain_traversability_map_) {
+                        auto trav_cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
+                        float res = trav_result.resolution;
+                        int gs = trav_result.grid_size;
+                        // 从 center 和 grid_size 计算 origin
+                        float half_size = gs * res * 0.5f;
+                        float ox = trav_result.center.x() - half_size;
+                        float oy = trav_result.center.y() - half_size;
+                        for (int y = 0; y < gs; ++y) {
+                            for (int x = 0; x < gs; ++x) {
+                                const auto& cell = trav_result.cells[y * gs + x];
+                                if (cell.label == traversable_terrain::TraversabilityLabel::UNKNOWN) continue;
+                                pcl::PointXYZI pt;
+                                pt.x = ox + (x + 0.5f) * res;
+                                pt.y = oy + (y + 0.5f) * res;
+                                pt.z = 0.0f;  // TraversabilityCell 不含高程，使用 0
+                                // 用 intensity 编码可通行性标签
+                                switch (cell.label) {
+                                    case traversable_terrain::TraversabilityLabel::TRAVERSABLE: pt.intensity = 1.0f; break;
+                                    case traversable_terrain::TraversabilityLabel::CONDITIONALLY_TRAVERSABLE: pt.intensity = 0.5f; break;
+                                    case traversable_terrain::TraversabilityLabel::NON_TRAVERSABLE: pt.intensity = 0.0f; break;
+                                    default: pt.intensity = -1.0f; break;
+                                }
+                                trav_cloud->push_back(pt);
+                            }
+                        }
+                        if (!trav_cloud->empty()) {
+                            trav_cloud->width = trav_cloud->size();
+                            trav_cloud->height = 1;
+                            trav_cloud->is_dense = true;
+                            sensor_msgs::msg::PointCloud2 trav_msg;
+                            pcl::toROSMsg(*trav_cloud, trav_msg);
+                            trav_msg.header.frame_id = "map";
+                            trav_msg.header.stamp = grid.header.stamp;
+                            pub_terrain_traversability_map_->publish(trav_msg);
+                        }
+                    }
+
+                    // 调试模式：发布高程图可视化（高度着色点云）
+                    if (terrain_debug_mode_ && pub_terrain_elevation_map_) {
+                        auto elev_cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
+                        float res = trav_result.resolution;
+                        int gs = trav_result.grid_size;
+                        float half_size = gs * res * 0.5f;
+                        float ox = trav_result.center.x() - half_size;
+                        float oy = trav_result.center.y() - half_size;
+                        for (int y = 0; y < gs; ++y) {
+                            for (int x = 0; x < gs; ++x) {
+                                const auto& cell = trav_result.cells[y * gs + x];
+                                if (cell.label == traversable_terrain::TraversabilityLabel::UNKNOWN) continue;
+                                pcl::PointXYZI pt;
+                                pt.x = ox + (x + 0.5f) * res;
+                                pt.y = oy + (y + 0.5f) * res;
+                                pt.z = cell.slope * 0.01f;  // 用 slope 近似高程可视化
+                                pt.intensity = cell.roughness;  // 用 roughness 着色
+                                elev_cloud->push_back(pt);
+                            }
+                        }
+                        if (!elev_cloud->empty()) {
+                            elev_cloud->width = elev_cloud->size();
+                            elev_cloud->height = 1;
+                            elev_cloud->is_dense = true;
+                            sensor_msgs::msg::PointCloud2 elev_msg;
+                            pcl::toROSMsg(*elev_cloud, elev_msg);
+                            elev_msg.header.frame_id = "map";
+                            elev_msg.header.stamp = grid.header.stamp;
+                            pub_terrain_elevation_map_->publish(elev_msg);
+                        }
+                    }
+                });
+
+            terrain_online_processor_->start();
+            LOG(INFO) << "[RosInterface] 在线地形提取处理器已初始化并启动"
+                      << " (debug=" << (terrain_debug_mode_ ? "true" : "false") << ")";
+        }
+
+        LOG(INFO) << "[RosInterface] 地形提取模式: " << tc.terrain_extract_mode;
     }
+
+    // 将全局外参矩阵传递给所有保存器
+    if (traj_saver_) traj_saver_->setGlobalExtrinsic(global_extrinsic_);
+    if (ply_saver_) ply_saver_->setGlobalExtrinsic(global_extrinsic_);
+    if (terrain_ply_saver_) terrain_ply_saver_->setGlobalExtrinsic(global_extrinsic_);
 
     // 初始化异步 I/O 工作线程（用于 PLY/轨迹保存）
     if (save_traj_enable || save_ply_enable) {
@@ -246,11 +459,29 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
 
         // GICP 几何验证参数
         lc_config.gicp_config.min_inliers = yaml_helper.get<int>("loop_gicp_min_inliers", 100);
+        lc_config.gicp_config.min_registration_points = yaml_helper.get<int>("loop_gicp_min_registration_points", 100);
         lc_config.gicp_config.fitness_thresh = yaml_helper.get<double>("loop_gicp_fitness_thresh", 0.3);
         lc_config.gicp_config.max_correspondence_dist = yaml_helper.get<double>("loop_gicp_max_corr_dist", 2.0);
         lc_config.gicp_config.max_iterations = yaml_helper.get<int>("loop_gicp_max_iterations", 50);
         lc_config.gicp_config.num_threads = yaml_helper.get<int>("loop_gicp_num_threads", 4);
         lc_config.gicp_config.downsampling_resolution = yaml_helper.get<double>("loop_gicp_ds_resolution", 0.5);
+
+        // GICP Sparse-to-Dense 模式参数
+        lc_config.gicp_config.dense_enable = yaml_helper.get<bool>("loop_gicp_dense_enable", false);
+        lc_config.gicp_config.dense_nearby_frames = yaml_helper.get<int>("loop_gicp_dense_nearby_frames", 3);
+        if (lc_config.gicp_config.dense_nearby_frames < 1 || lc_config.gicp_config.dense_nearby_frames > 10) {
+            LOG(WARNING) << "[RosInterface] loop_gicp_dense_nearby_frames 超出合理范围 ("
+                         << lc_config.gicp_config.dense_nearby_frames << ")，clamp 到 [1, 10]";
+            lc_config.gicp_config.dense_nearby_frames = std::clamp(lc_config.gicp_config.dense_nearby_frames, 1, 10);
+        }
+
+        // GICP 重叠率校验参数
+        lc_config.gicp_config.min_overlap_ratio = yaml_helper.get<double>("loop_gicp_min_overlap_ratio", 0.5);
+        if (lc_config.gicp_config.min_overlap_ratio <= 0.0 || lc_config.gicp_config.min_overlap_ratio > 1.0) {
+            LOG(WARNING) << "[RosInterface] loop_gicp_min_overlap_ratio=" << lc_config.gicp_config.min_overlap_ratio
+                         << " 超出有效范围 (0.0, 1.0]，回退到默认值 0.5";
+            lc_config.gicp_config.min_overlap_ratio = 0.5;
+        }
 
         // 线程资源控制参数
         lc_config.loop_thread_sleep_ms = yaml_helper.get<int>("loop_thread_sleep_ms", 10);
@@ -291,7 +522,28 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
         lc_config.proximity_loop_enable = yaml_helper.get<bool>("proximity_loop_enable", false);
         lc_config.proximity_search_radius = yaml_helper.get<double>("proximity_search_radius", -1.0);
         lc_config.proximity_max_correction_dist = yaml_helper.get<double>("proximity_max_correction_dist", -1.0);
-        lc_config.proximity_candidate_max_dist = yaml_helper.get<double>("proximity_candidate_max_dist", -1.0);
+
+        // GICP 一致性校验参数
+        lc_config.consistency_ratio_thresh = yaml_helper.get<double>("consistency_ratio_thresh", 0.3);
+        if (lc_config.consistency_ratio_thresh < 0.0 || lc_config.consistency_ratio_thresh > 1.0) {
+            LOG(WARNING) << "[RosInterface] consistency_ratio_thresh=" << lc_config.consistency_ratio_thresh
+                         << " 不合理（范围0.0~1.0），使用默认值 0.3";
+            lc_config.consistency_ratio_thresh = 0.3;
+        }
+        lc_config.min_dist_for_consistency_check = yaml_helper.get<double>("min_dist_for_consistency_check", 1.0);
+        if (lc_config.min_dist_for_consistency_check < 0.0) {
+            LOG(WARNING) << "[RosInterface] min_dist_for_consistency_check=" << lc_config.min_dist_for_consistency_check
+                         << " 不合理（必须>=0），使用默认值 1.0";
+            lc_config.min_dist_for_consistency_check = 1.0;
+        }
+
+        // GICP 配准结果与初始猜测的旋转一致性检查参数
+        lc_config.max_yaw_deviation = yaml_helper.get<double>("loop_max_yaw_deviation", 30.0);
+        if (lc_config.max_yaw_deviation < 5.0 || lc_config.max_yaw_deviation > 180.0) {
+            LOG(WARNING) << "[RosInterface] loop_max_yaw_deviation=" << lc_config.max_yaw_deviation
+                         << " 超出有效范围 [5.0, 180.0]，回退到默认值 30.0";
+            lc_config.max_yaw_deviation = 30.0;
+        }
 
         // 边界帧补偿失败阈值倍数
         lc_config.boundary_fail_multiplier = yaml_helper.get<double>("boundary_fail_multiplier", 8.0);
@@ -306,11 +558,58 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
                   << "m (keyframe_dist=" << lc_config.keyframe_config.keyframe_dist_thresh
                   << "m × " << lc_config.boundary_fail_multiplier << ")";
 
+        // 非边界帧严重异常阈值倍数（error_thresh = keyframe_dist_thresh × odom_error_multiplier）
+        lc_config.odom_error_multiplier = yaml_helper.get<double>("odom_error_multiplier", 5.0);
+        if (lc_config.odom_error_multiplier <= 1.0) {
+            LOG(WARNING) << "[RosInterface] odom_error_multiplier=" << lc_config.odom_error_multiplier
+                         << " 不合理（必须>1.0），使用默认值 5.0";
+            lc_config.odom_error_multiplier = 5.0;
+        }
+        LOG(INFO) << "[RosInterface] 非边界帧严重异常阈值: "
+                  << std::fixed << std::setprecision(2)
+                  << (lc_config.keyframe_config.keyframe_dist_thresh * lc_config.odom_error_multiplier)
+                  << "m (keyframe_dist=" << lc_config.keyframe_config.keyframe_dist_thresh
+                  << "m × " << lc_config.odom_error_multiplier << ")";
+
+        // 连续跳过计数器触发强制接纳的阈值
+        lc_config.max_consecutive_skip = yaml_helper.get<int>("max_consecutive_skip", 3);
+        if (lc_config.max_consecutive_skip < 1) {
+            LOG(WARNING) << "[RosInterface] max_consecutive_skip=" << lc_config.max_consecutive_skip
+                         << " 不合理（必须>=1），使用默认值 3";
+            lc_config.max_consecutive_skip = 3;
+        }
+        LOG(INFO) << "[RosInterface] 连续跳过强制接纳阈值: " << lc_config.max_consecutive_skip << " 次";
+
+        // 跨帧因子跳过帧数硬上限
+        lc_config.max_skip_frames = yaml_helper.get<int>("max_skip_frames", 5);
+        if (lc_config.max_skip_frames < 1) {
+            LOG(WARNING) << "[RosInterface] max_skip_frames=" << lc_config.max_skip_frames
+                         << " 不合理（必须>=1），使用默认值 5";
+            lc_config.max_skip_frames = 5;
+        }
+        LOG(INFO) << "[RosInterface] 跨帧因子跳过帧数硬上限: " << lc_config.max_skip_frames << " 帧";
+
         // 位姿图优化噪声参数
         lc_config.pose_graph_config.odom_trans_noise = yaml_helper.get<double>("loop_pg_odom_trans_noise", 0.1);
         lc_config.pose_graph_config.odom_rot_noise = yaml_helper.get<double>("loop_pg_odom_rot_noise", 0.05);
         lc_config.pose_graph_config.prior_trans_noise = yaml_helper.get<double>("loop_pg_prior_trans_noise", 0.01);
         lc_config.pose_graph_config.prior_rot_noise = yaml_helper.get<double>("loop_pg_prior_rot_noise", 0.01);
+
+        // 信息矩阵异常时的回退噪声模型 sigma 值 [rot_x, rot_y, rot_z, trans_x, trans_y, trans_z]
+        {
+            auto fallback_vec = yaml_helper.get<std::vector<double>>("loop_pg_fallback_noise_sigmas", {});
+            if (fallback_vec.size() == 6) {
+                for (size_t i = 0; i < 6; ++i) {
+                    lc_config.pose_graph_config.fallback_noise_sigmas[i] = fallback_vec[i];
+                }
+                LOG(INFO) << "[RosInterface] 回退噪声模型 sigma: ["
+                          << fallback_vec[0] << ", " << fallback_vec[1] << ", " << fallback_vec[2] << ", "
+                          << fallback_vec[3] << ", " << fallback_vec[4] << ", " << fallback_vec[5] << "]";
+            } else if (!fallback_vec.empty()) {
+                LOG(WARNING) << "[RosInterface] loop_pg_fallback_noise_sigmas 长度不为6（实际="
+                             << fallback_vec.size() << "），使用默认值 [0.05, 0.05, 0.05, 0.1, 0.1, 0.1]";
+            }
+        }
         if (lc_config.proximity_loop_enable) {
             double effective_radius = lc_config.proximity_search_radius > 0.0
                                          ? lc_config.proximity_search_radius
@@ -318,16 +617,11 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
             double effective_prox_corr = lc_config.proximity_max_correction_dist > 0.0
                                              ? lc_config.proximity_max_correction_dist
                                              : lc_config.max_correction_dist;
-            double effective_prox_cand = lc_config.proximity_candidate_max_dist > 0.0
-                                             ? lc_config.proximity_candidate_max_dist
-                                             : effective_radius;
             LOG(INFO) << "[RosInterface] 邻近轨迹回环检测: 已启用"
                       << ", 搜索半径=" << effective_radius << " m"
                       << (lc_config.proximity_search_radius <= 0.0 ? "（回退使用 max_correction_dist）" : "")
                       << ", 安全阀阈值=" << effective_prox_corr << " m"
-                      << (lc_config.proximity_max_correction_dist <= 0.0 ? "（回退使用 max_correction_dist）" : "")
-                      << ", 候选距离阈值=" << effective_prox_cand << " m"
-                      << (lc_config.proximity_candidate_max_dist <= 0.0 ? "（回退使用搜索半径）" : "");
+                      << (lc_config.proximity_max_correction_dist <= 0.0 ? "（回退使用 max_correction_dist）" : "");
         } else {
             LOG(INFO) << "[RosInterface] 邻近轨迹回环检测: 已禁用";
         }
@@ -411,6 +705,10 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
             LOG(WARNING) << "[RosInterface] loop_gicp_min_inliers 非法，回退到 100";
             lc_config.gicp_config.min_inliers = 100;
         }
+        if (lc_config.gicp_config.min_registration_points <= 0) {
+            LOG(WARNING) << "[RosInterface] loop_gicp_min_registration_points 非法，回退到 100";
+            lc_config.gicp_config.min_registration_points = 100;
+        }
         if (lc_config.gicp_config.fitness_thresh <= 0.0) {
             LOG(WARNING) << "[RosInterface] loop_gicp_fitness_thresh 非法，回退到 0.3";
             lc_config.gicp_config.fitness_thresh = 0.3;
@@ -451,13 +749,16 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
                   << lc_config.isc_config.candidate_top_k << "/"
                   << lc_config.isc_config.coarse_thresh_ratio << "/"
                   << lc_config.isc_config.num_threads
-                  << ", gicp(inliers/fitness/corr/iter/threads/ds)="
+                  << ", gicp(inliers/min_reg_pts/fitness/corr/iter/threads/ds)="
                   << lc_config.gicp_config.min_inliers << "/"
+                  << lc_config.gicp_config.min_registration_points << "/"
                   << lc_config.gicp_config.fitness_thresh << "/"
                   << lc_config.gicp_config.max_correspondence_dist << "/"
                   << lc_config.gicp_config.max_iterations << "/"
                   << lc_config.gicp_config.num_threads << "/"
                   << lc_config.gicp_config.downsampling_resolution
+                  << ", dense=" << (lc_config.gicp_config.dense_enable ? "ON" : "OFF")
+                  << "(nearby=" << lc_config.gicp_config.dense_nearby_frames << ")"
                   << ", queue=" << lc_config.max_queue_size
                   << ", sleep_ms=" << lc_config.loop_thread_sleep_ms
                   << ", verbose=" << lc_config.verbose
@@ -503,26 +804,26 @@ bool RosInterface::initParamAndReset(const std::string& config_file) {
 
         // 异常关键帧过滤参数
         {
-            const bool outlier_filter_enable = yaml_helper.get<bool>("outlier_filter_enable", true);
+            outlier_filter_enable_ = yaml_helper.get<bool>("outlier_filter_enable", true);
             double outlier_dist_multiplier = yaml_helper.get<double>("outlier_dist_multiplier", 5.0);
             if (outlier_dist_multiplier <= 1.0) {
                 LOG(WARNING) << "[RosInterface] outlier_dist_multiplier=" << outlier_dist_multiplier
                              << " 不合理（必须>1.0），使用默认值 5.0";
                 outlier_dist_multiplier = 5.0;
             }
-            const double outlier_dist_thresh =
+            outlier_dist_thresh_ =
                 lc_config.keyframe_config.keyframe_dist_thresh * outlier_dist_multiplier;
             if (ply_saver_) {
-                ply_saver_->setOutlierFilterParams(outlier_filter_enable, outlier_dist_thresh);
+                ply_saver_->setOutlierFilterParams(outlier_filter_enable_, outlier_dist_thresh_);
             }
             if (terrain_ply_saver_) {
-                terrain_ply_saver_->setOutlierFilterParams(outlier_filter_enable, outlier_dist_thresh);
+                terrain_ply_saver_->setOutlierFilterParams(outlier_filter_enable_, outlier_dist_thresh_);
             }
             if (traj_saver_) {
-                traj_saver_->setOutlierFilterParams(outlier_filter_enable, outlier_dist_thresh);
+                traj_saver_->setOutlierFilterParams(outlier_filter_enable_, outlier_dist_thresh_);
             }
-            LOG(INFO) << "[RosInterface] 异常帧过滤: enable=" << outlier_filter_enable
-                      << " thresh=" << std::fixed << std::setprecision(2) << outlier_dist_thresh
+            LOG(INFO) << "[RosInterface] 异常帧过滤: enable=" << outlier_filter_enable_
+                      << " thresh=" << std::fixed << std::setprecision(2) << outlier_dist_thresh_
                       << "m (keyframe_dist=" << lc_config.keyframe_config.keyframe_dist_thresh
                       << "m × " << outlier_dist_multiplier << ")";
         }
@@ -1063,6 +1364,11 @@ void RosInterface::run() {
             if (traj_saver_) {
                 traj_saver_->applyCorrection(delta_rot, delta_pos);
             }
+
+            // 通知在线地形提取处理器重建高程图
+            if (terrain_online_processor_) {
+                terrain_online_processor_->onLoopClosure();
+            }
         }
     }
 #endif
@@ -1106,6 +1412,16 @@ void RosInterface::run() {
         } else {
             ply_saver_->save(cloud_copy);
         }
+    }
+
+    // 在线地形提取：将当前帧 body 坐标系点云和位姿提交给在线处理器
+    if (terrain_online_processor_ && cloud_down_body_ && !cloud_down_body_->empty()) {
+        Eigen::Isometry3d current_pose = Eigen::Isometry3d::Identity();
+        current_pose.linear() = kilo_->getRot();
+        current_pose.translation() = kilo_->getPos();
+        // 深拷贝点云，避免与 SLAM 主循环的 runReset() 产生数据竞争
+        CloudPtr cloud_body_copy = std::make_shared<PointCloudType>(*cloud_down_body_);
+        terrain_online_processor_->processFrame(cloud_body_copy, current_pose, end_time);
     }
 
 #ifdef HAS_GTSAM
@@ -1172,12 +1488,22 @@ void RosInterface::run() {
                 LOG(WARNING) << "[RosInterface] 回环局部点云为空，跳过本帧推送（避免无效关键帧进入回环检测）";
             } else {
                 if (!has_loop_push_pose_) {
+                    size_t raw_local_pts = cloud_raw_local_for_terrain ? cloud_raw_local_for_terrain->points.size() : 0;
+                    size_t local_pts = cloud_local_for_loop->points.size();
                     LOG(INFO) << "\033[32m[RosInterface] 首次推送回环关键帧，"
                               << (using_raw ? "使用 cloud_raw_" : "回退使用 cloud_down_body_")
                               << "，cloud_raw 点数=" << (cloud_raw_ ? cloud_raw_->points.size() : 0)
-                              << ", cloud_local 点数=" << cloud_local_for_loop->points.size()
-                              << (cloud_raw_local_for_terrain ? ", cloud_raw_local 点数=" + std::to_string(cloud_raw_local_for_terrain->points.size()) : "")
+                              << ", cloud_local 点数=" << local_pts
+                              << (cloud_raw_local_for_terrain ? ", cloud_raw_local 点数=" + std::to_string(raw_local_pts) : "")
                               << "\033[0m";
+                    // 验证 cloud_raw_local 是否确实是未降采样的原始点云
+                    // 注意：此时 cloud_local_for_loop 尚未经过 downsampleKeyframeCloud()，
+                    // 两者点数应相同（都是原始 body 坐标系点云）。
+                    // 真正的对比应在 KeyframeManager 存储后进行（cloud_local 被降采样，cloud_raw_local 不降采样）。
+                    if (cloud_raw_local_for_terrain && raw_local_pts == local_pts) {
+                        LOG(INFO) << "[RosInterface] cloud_raw_local 与 cloud_local 点数相同 ("
+                                  << raw_local_pts << ")，这是预期行为（pushKeyframe 内部会对 cloud_local 降采样）";
+                    }
                 }
                 loop_closure_handler_->pushKeyframe(end_time, current_pose, cloud_for_loop,
                                                      cloud_local_for_loop, cloud_raw_local_for_terrain);

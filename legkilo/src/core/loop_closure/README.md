@@ -1,7 +1,7 @@
 # 回环检测模块设计文档
 
 > **模块路径**: `legkilo/src/core/loop_closure/`
-> **最后更新**: 2026-04-10
+> **最后更新**: 2026-04-17
 
 ---
 
@@ -54,14 +54,14 @@ graph TB
         end
 
         subgraph executeLoopVerification
-            VERIFY --> GICP[GICP 几何验证<br/>small_gicp]
+            VERIFY --> GICP[GICP 几何验证<br/>small_gicp<br/>双次配准 + 一致性校验<br/>+ yaw 偏差检查]
             GICP -->|失败| REJECT[拒绝]
             GICP -->|通过| PRECHECK[预检查修正量]
             PRECHECK -->|超阈值| REJECT
             PRECHECK -->|通过| ADD_LOOP[添加回环因子]
-            ADD_LOOP --> OPTIMIZE[ISAM2 增量优化]
-            OPTIMIZE --> SAFETY{安全阀检查<br/>max_correction}
-            SAFETY -->|超阈值| ROLLBACK[回滚位姿 +<br/>移除因子 +<br/>覆盖 ISAM2 估计]
+            ADD_LOOP --> OPTIMIZE[ISAM2 增量优化<br/>快照保存]
+            OPTIMIZE --> SAFETY{正交化 + 行列式检查<br/>+ NaN/Inf 检查}
+            SAFETY -->|异常| ROLLBACK[rollbackOptimization<br/>快照恢复回滚<br/>+ 回写旧位姿]
             SAFETY -->|通过| APPLY[回写优化位姿<br/>+ delta 补偿<br/>+ 设置边界帧信息]
             APPLY --> CORRECTION[生成 LoopCorrection<br/>供前端消费]
         end
@@ -131,6 +131,8 @@ graph TB
 - **位姿更新**: `updateKeyframePose()` 同时重建 `cloud_world`（从 `cloud_local` + 新位姿）
 - **无效帧标记**: `markKeyframeInvalid()` 标记边界帧补偿失败的帧，保存和可视化时跳过
 - **Delta 补偿**: `applyDeltaCorrection()` 对未被优化覆盖的新帧执行左乘修正
+- **邻近帧查询**: `getNearbyKeyframes()` 获取指定帧前后各 N 帧，供 GICP Dense 模式使用
+- **邻近搜索**: `findNearestKeyframe()` 基于 ID 的跳过语义，与 ISC 通道一致
 
 **数据结构**:
 
@@ -185,6 +187,8 @@ ISCDescriptor { height_context, intensity_context }
 distance = height_weight × cosine_dist(height) + (1 - height_weight) × cosine_dist(intensity)
 ```
 
+**列移位距离计算**: `columnShiftDistance()` 同时考虑两个描述符各自的有效列掩码（`valid_mask1` 和 `valid_mask2`），正确处理两个描述符有效列不同的情况。
+
 ### 2.4 LoopGicpVerifier — GICP 几何验证器
 
 **职责**: 对回环候选帧对进行精确的点云配准验证，过滤 ISC 误检。
@@ -194,35 +198,46 @@ distance = height_weight × cosine_dist(height) + (1 - height_weight) × cosine_
 **验证流程**:
 
 ```
-输入: target_cloud (历史帧), source_cloud (当前帧), init_guess
+输入: target_cloud (历史帧/Dense多帧合并), source_cloud (当前帧), init_guess
     │
     ▼
 预处理: voxel 降采样 + KD-Tree 构建 + 协方差估计
+    │  （Dense 模式下 target 已预降采样，跳过内部降采样）
     │
     ▼
 配准尝试1: 使用 ISC yaw + 里程计相对平移作为初始猜测
     │
     ▼
-配准尝试2: 使用单位矩阵作为初始猜测（回退策略）
+配准尝试2: 使用单位矩阵/仅平移猜测作为初始猜测（回退策略）
     │
     ▼
 选择最优结果（优先 inliers 更多的，含骤降保护）
     │
     ▼
-通过条件: converged && inliers >= min_inliers && fitness < fitness_thresh
+通过条件: converged
+         && inliers >= min_inliers
+         && fitness < fitness_thresh
+         && overlap_ratio >= min_overlap_ratio
     │
     ▼
-输出: T_target_source, information (Hessian), fitness_score
+输出: T_target_source, information (Hessian), fitness_score,
+      overlap_ratio, used_identity_guess
 ```
+
+**Sparse-to-Dense 模式**: 当 `dense_enable=true` 时，合并候选帧前后 `dense_nearby_frames` 帧的点云为稠密 target，提高配准内点数，适配 Livox MID360 单帧稀疏的特性。
 
 **关键参数** (当前配置):
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| `min_inliers` | 900 | 最小内点数（严格，确保高质量匹配） |
+| `min_inliers` | 500 | 最小内点数 |
+| `min_registration_points` | 300 | 尝试配准的最低有效点数（与 min_inliers 解耦） |
 | `fitness_thresh` | 0.15 | fitness score 上限 |
-| `max_corr_dist` | 0.1m | 最大对应点距离 |
-| `ds_resolution` | 0.2m | 预处理降采样分辨率 |
+| `max_corr_dist` | 0.3 m | 最大对应点距离 |
+| `ds_resolution` | 0.2 m | 预处理降采样分辨率 |
+| `min_overlap_ratio` | 0.4 | 最小重叠率（inliers / 降采样后 source 点数） |
+| `dense_enable` | true | Sparse-to-Dense 模式开关 |
+| `dense_nearby_frames` | 4 | Dense 模式候选帧前后各取的邻近帧数 |
 
 ### 2.5 PoseGraphOptimizer — 位姿图优化器
 
@@ -245,11 +260,66 @@ distance = height_weight × cosine_dist(height) + (1 - height_weight) × cosine_
   ● BetweenFactor<Pose3>   — 回环因子（GICP 相对变换 + 信息矩阵）
 ```
 
+**持久化记录**:
+
+| 数据结构 | 用途 |
+|----------|------|
+| `odom_factor_pairs_` | 已添加的里程计因子对 `(from_id, to_id)`，供重建时使用 |
+| `accepted_loop_factors_` | 已接受的回环因子记录 `(from_id, to_id, T_from_to, information)`，供重建时使用 |
+
 **安全机制**:
 
+- **快照恢复**: `rollbackToSnapshot()` 使用优化前保存的精确快照重建 ISAM2，避免反算里程计因子的累积误差
+  - 步骤 4 中包含**防御性断言**：通过 `dynamic_cast` 验证快照增量因子图的最后一个因子确实是 `BetweenFactor<Pose3>`（回环因子），验证失败时输出 WARNING 日志但不中断恢复流程
 - **因子移除**: `removeLastLoopFactor()` 通过 ISAM2 的 `removeFactorIndices` 从贝叶斯树中移除被拒绝的回环因子
-- **估计覆盖**: `overrideEstimates()` 在安全阀触发时将 ISAM2 内部估计回滚到优化前
+- **估计覆盖**: `overrideEstimates()` 在安全阀触发时将 ISAM2 内部估计回滚到优化前，支持 `force_rebuild` 参数触发 ISAM2 重建以同步线性化点
 - **噪声放松**: 边界帧因子支持 `noise_scale` 倍数，降低不确定约束的影响力
+- **信息矩阵异常回退**: `toNoiseModel()` 对 NaN/Inf、不可逆、非正定的信息矩阵使用可配置的 `fallback_noise_sigmas` 回退噪声模型
+- **清除回环因子**: `clearLoopFactorsAndRebuild()` 清除所有历史回环因子并重建 ISAM2，用于历史回环因子累积导致全局异常时
+
+**三级重建回退策略**:
+
+```
+optimize() 连续失败 N 次
+    │
+    ▼
+rebuildISAM2() — 使用 current_estimates_ + odom_factor_pairs_ + accepted_loop_factors_ 全量重建
+    │  ├─ 过滤孤立变量（无里程计因子连接的帧）
+    │  └─ 保留历史回环因子约束
+    │
+    ├─ 成功 → 恢复正常
+    │
+    └─ 失败 ▼
+minimalRebuildISAM2(100) — 仅使用最后 100 个里程计因子对构建短链因子图
+    │  ├─ 截断 odom_factor_pairs_（仅保留最近部分）
+    │  └─ 截断 accepted_loop_factors_（仅保留两端帧 ID 都在最近帧范围内的回环因子）
+    │
+    ├─ 成功 → 部分恢复
+    └─ 失败 ▼
+resetISAM2() — 创建全新空 ISAM2，仅保留最后一帧作为先验
+    │  ├─ 清空 odom_factor_pairs_ 和 accepted_loop_factors_
+    │  └─ 设置 is_reset_ 标志通知上层重置相关状态
+    │
+    ├─ 成功 → 历史数据丢失，从头开始
+    └─ 失败 → 进入降级模式（仅添加因子不执行优化）
+```
+
+**ISAM2 快照机制**:
+
+```cpp
+struct ISAM2Snapshot {
+    gtsam::Values current_estimates;          // 优化前的估计值深拷贝
+    gtsam::NonlinearFactorGraph graph;        // 待注入的增量因子图深拷贝
+    gtsam::Values initial_values;             // 待注入的初始值深拷贝
+    size_t total_factor_count = 0;            // 全局因子计数器
+    int64_t last_loop_factor_index = -1;      // 最近回环因子索引
+    size_t accepted_loop_factors_size = 0;    // 回环因子列表大小（回滚时截断）
+    size_t odom_factor_pairs_size = 0;        // 里程计因子对列表大小（回滚时截断）
+    bool valid = false;                       // 快照有效性标志
+};
+```
+
+快照仅在存在回环因子的 `optimize()` 调用前保存（`isam2_->update()` 之前），避免每帧拷贝开销。
 
 ---
 
@@ -258,7 +328,7 @@ distance = height_weight × cosine_dist(height) + (1 - height_weight) × cosine_
 ```mermaid
 flowchart TD
     START([帧入队]) --> S0[步骤0: 边界帧状态管理<br/>超时检查 / 过期清除]
-    S0 --> S0_5[步骤0.5: 判断是否边界帧<br/>预计算 prev_pose_before_correction]
+    S0 --> S0_5[步骤0.5: 判断是否边界帧<br/>预计算 prev_pose_before_correction<br/>精确查找 boundary_old_poses_]
     S0_5 --> S0_6[步骤0.6: 更新多帧累积缓冲区]
     S0_6 --> S1[步骤1: tryAddKeyframe<br/>运动量准入检查]
     S1 -->|未通过| RET1([return])
@@ -318,9 +388,44 @@ flowchart TD
 
 ---
 
-## 5. 边界帧处理机制
+## 5. GICP 几何验证与后检查流水线
 
-### 5.1 问题背景
+### 5.1 GICP 双次配准策略
+
+```
+配准尝试1: ISC yaw + 里程计相对平移 作为初始猜测
+    │
+    ├─ 成功 → 记录 result1
+    └─ 失败 → 记录 result1 (fail)
+    │
+    ▼
+配准尝试2: 单位矩阵/仅平移猜测 作为初始猜测（回退策略）
+    │
+    ├─ 成功 → 记录 result2
+    └─ 失败 → 记录 result2 (fail)
+    │
+    ▼
+选择最优结果:
+    ├─ 两次都成功 → 选 inliers 更多的（含骤降保护）
+    ├─ 仅一次成功 → 选成功的那次
+    └─ 两次都失败 → 验证失败
+```
+
+### 5.2 GICP 后检查链
+
+GICP 配准通过后，在添加回环因子前执行以下检查：
+
+| 检查 | 条件 | 说明 |
+|------|------|------|
+| **一致性校验** | `T_trans_norm / spatial_distance < consistency_ratio_thresh` 且 `spatial_distance > min_dist_for_consistency_check` | 防止 GICP 收敛到零平移局部最优 |
+| **yaw 偏差检查** | `|gicp_yaw - init_guess_yaw| > max_yaw_deviation` | 防止 GICP 收敛到旋转方向错误的解 |
+| **预检查修正量** | `estimated_correction > precheck_thresh`（`precheck_thresh = effective_max_correction_dist × 1.2`，若 `used_identity_guess` 则 `effective_max_correction_dist` 先乘以 0.5） | 防止明显错误的回环因子进入 ISAM2 |
+
+---
+
+## 6. 边界帧处理机制
+
+### 6.1 问题背景
 
 当回环优化成功后，ISAM2 更新了历史帧位姿，同时生成 delta 修正量供前端 ESKF 消费。在 delta 被消费之前的"窗口期"内，新入队的帧位姿来自未修正的 ESKF，与已优化的历史帧存在坐标系不一致。
 
@@ -338,7 +443,7 @@ flowchart TD
   │                                   │ needs_delta_correction=false
 ```
 
-### 5.2 三种坐标系场景
+### 6.2 三种坐标系场景
 
 边界帧的里程计因子 `from_pose → to_pose` 必须在同一坐标系中计算：
 
@@ -346,9 +451,11 @@ flowchart TD
 |------|------|-----------|---------|------|
 | **A** | `needs_delta_correction=false` | `prev_kf->pose` (ISAM2优化后) | `input.pose` (ESKF修正后) | 两者均在新坐标系 |
 | **B** | `needs_delta_correction=true` 且 `prev_kf==query_id` | `boundary_query_old_pose_` (优化前旧位姿) | `input.pose` (ESKF原始) | 两者均在旧坐标系，精确匹配 |
-| **C** | `needs_delta_correction=true` 且 `prev_kf≠query_id` | `boundary_delta_⁻¹ × prev_kf->pose` (近似) | `input.pose` (ESKF原始) | 两者均在旧坐标系，delta 均匀性假设 |
+| **C** | `needs_delta_correction=true` 且 `prev_kf≠query_id` | 优先从 `boundary_old_poses_` 精确查找；回退到 `boundary_delta_⁻¹ × prev_kf->pose` (近似) | `input.pose` (ESKF原始) | 两者均在旧坐标系 |
 
-### 5.3 边界帧状态变量生命周期
+**场景 C 精确查找机制**: `boundary_old_poses_` 存储 ISAM2 优化覆盖范围内所有帧在优化前的旧位姿 `(id -> old_pose)`。场景 C 优先从此映射中精确查找 `prev_kf` 的旧位姿，消除了 delta 均匀性假设带来的误差。仅当 `prev_kf` 不在优化覆盖范围内时，才回退到近似公式。
+
+### 6.3 边界帧状态变量生命周期
 
 ```
 executeLoopVerification() 成功:
@@ -357,6 +464,7 @@ executeLoopVerification() 成功:
   ├─ 保存 boundary_delta_ = delta
   ├─ 保存 boundary_query_old_pose_ = latest_old_pose
   ├─ 保存 boundary_query_id_ = query_id
+  ├─ 保存 boundary_old_poses_ = old_poses（所有被优化帧的旧位姿）
   └─ 重置 boundary_frame_counter_ = 0
 
 processKeyframe() 边界帧成功处理:
@@ -367,7 +475,7 @@ processKeyframe() 边界帧成功处理:
   └─ 过期清除: last_keyframe_id_ > last_optimized_kf_id_ → 清除
 ```
 
-### 5.4 异常帧处理
+### 6.4 异常帧处理
 
 当边界帧补偿失败（相对平移超过 `boundary_fail_thresh`）时：
 
@@ -389,7 +497,7 @@ checkBoundaryCompensationFailure():
 **异常帧的影响隔离**:
 
 | 环节 | 处理方式 |
-|------|---------|
+|------|---------| 
 | ISC 描述符 | 不生成、不添加到数据库（早期 return） |
 | 回环候选检索 | 不作为查询帧；匹配帧检查 `is_invalid` 后拒绝 |
 | 邻近搜索 | `findNearestKeyframe()` 跳过 `is_invalid` 帧 |
@@ -399,13 +507,13 @@ checkBoundaryCompensationFailure():
 
 ---
 
-## 6. 暂缓因子机制
+## 7. 暂缓因子机制
 
-### 6.1 设计动机
+### 7.1 设计动机
 
 回环优化后，delta 修正量需要等待前端 ESKF 消费。在此期间新到达的帧的位姿可能处于旧坐标系或新坐标系（取决于 `needs_delta_correction`），直接添加里程计因子可能导致坐标系不一致。
 
-### 6.2 暂缓与刷新流程
+### 7.2 暂缓与刷新流程
 
 ```
 processKeyframe() 中:
@@ -426,7 +534,7 @@ flushDeferredOdomFactors() 中:
       addOdomFactor(from_id, to_id, from_pose, to_pose, initial_value, noise_scale)
 ```
 
-### 6.3 `needs_delta_correction` 快照机制
+### 7.3 `needs_delta_correction` 快照机制
 
 ```
 前端线程:                          回环线程:
@@ -443,41 +551,100 @@ flushDeferredOdomFactors() 中:
 
 ---
 
-## 7. 安全阀与回滚机制
+## 8. 安全阀与回滚机制
 
-### 7.1 三级安全检查
+### 8.1 三级安全检查
 
 ```
 executeLoopVerification():
 
   Level 1: 预检查（添加因子前）
-    estimated_correction > max_correction_dist × 1.2 ?
+    estimated_correction > precheck_thresh ?
+    （precheck_thresh = effective_max_correction_dist × 1.2，
+     若 used_identity_guess 则 effective_max_correction_dist 先乘以 0.5）
     → 直接拒绝，不添加因子到 ISAM2
 
-  Level 2: delta_pos 安全阀（优化后）
-    delta_pos.norm() > max_correction_dist ?
-    → 回滚位姿 + 移除因子 + 覆盖 ISAM2 估计
+  Level 2: 正交化 + 行列式安全阀（优化后）
+    delta_rot 通过四元数归一化确保严格正交
+    正交化后行列式偏离 1.0 超过 1e-6 ?
+    → rollbackOptimization() 回滚 + 拒绝修正量
 
-  Level 3: max_correction 安全阀（优化后）
-    max_correction > max_correction_dist ?
-    → 回滚位姿 + 移除因子 + 覆盖 ISAM2 估计
+  Level 3: NaN/Inf 安全阀（优化后）
+    !delta_rot.allFinite() || !delta_pos.allFinite() ?
+    → rollbackOptimization() 回滚 + 拒绝修正量
 ```
 
-### 7.2 回滚操作
+**设计理由**: GICP 几何验证（inliers + fitness + overlap 三指标 + 双次配准 + 一致性校验 + yaw 偏差检查）已足够全面，优化后仅需正交化/行列式/NaN/Inf 检查作为数值安全的最后防线。
+
+### 8.2 回滚操作
 
 ```
-安全阀触发时的完整回滚流程:
-  1. KeyframeManager: 用 old_poses 恢复所有被优化帧的位姿
-  2. PoseGraphOptimizer: removeLastLoopFactor() 从 ISAM2 移除回环因子
-  3. PoseGraphOptimizer: overrideEstimates(old_poses) 覆盖 ISAM2 内部估计
-  → 系统状态完全恢复到优化前
+rollbackOptimization() — 安全阀回滚统一辅助方法:
+
+  1. 尝试快照恢复: pose_graph_->rollbackToSnapshot()
+     ├─ 成功 → 精确恢复到优化前状态（零累积误差）
+     └─ 失败 → 回退到旧方案:
+         ├─ removeLastLoopFactor() 从 ISAM2 移除回环因子
+         ├─ overrideEstimates(old_poses, force_rebuild=true) 覆盖估计 + 重建 ISAM2
+         └─ 检查 isReset() 标志，必要时重置回环计数器
+
+  2. 回滚 KeyframeManager 位姿:
+     for each (id, old_pose) in old_poses:
+         keyframe_manager_->updateKeyframePose(id, old_pose)
+
+  3. 设置 safety_valve_triggered_ = true（重启帧机制标志）
 ```
+
+### 8.3 雪崩防护机制
+
+安全阀触发回滚后，若队列积压导致大量帧被丢弃，后续帧与 `last_keyframe_id_` 指向的帧之间可能存在不可消除的系统性偏差，导致所有后续帧的里程计因子相对平移持续超过 `error_thresh`，形成**雪崩效应**（所有帧永久被标记为无效）。
+
+系统提供两层防护机制：
+
+```
+非边界帧里程计因子异常检测:
+  if odom_rel_trans > error_thresh:
+      │
+      ├─ 检查1: consecutive_skip_count_ >= max_consecutive_skip ?
+      │   → 是: 强制接纳（放松噪声模型），重置计数器
+      │
+      ├─ 检查2: 跨帧跳过帧数 >= max_skip_frames ?
+      │   → 是: 无条件强制接纳（放松噪声模型）
+      │
+      └─ 两者均否: 正常拒绝，递增 consecutive_skip_count_，标记无效帧
+
+强制接纳时:
+  noise_scale = max(1.0, odom_rel_trans / warn_thresh)
+  → 使用放松噪声模型添加里程计因子，降低约束力但保持图连通性
+```
+
+### 8.4 重启帧机制
+
+安全阀触发回滚后，若检测到队列积压丢帧（`kf_id - last_keyframe_id_ > 1`），系统将当前帧视为"重启帧"，为其添加先验因子（而非里程计因子），避免与远古帧建立不合理的跨帧约束。
+
+```
+processKeyframe() 中:
+  if safety_valve_triggered_ == true:
+      │
+      ├─ kf_id - last_keyframe_id_ > 1 （存在丢帧）:
+      │   → 添加先验因子 addPriorFactor(kf_id, input.pose)
+      │   → 更新 last_keyframe_id_ = kf_id
+      │   → 重置 safety_valve_triggered_ = false
+      │   → 重置 consecutive_skip_count_ = 0
+      │   → 跳过里程计因子逻辑，直接进入 ISC 描述符生成
+      │
+      └─ kf_id == last_keyframe_id_ + 1 （帧连续，无丢帧）:
+          → 重置 safety_valve_triggered_ = false
+          → 按正常流程处理里程计因子
+```
+
+**设计意图**: 先验因子为当前帧提供绝对位姿约束，使其成为位姿图中的新"锚点"，后续帧可以正常与其建立里程计因子，从而彻底打破雪崩循环。
 
 ---
 
-## 8. 配置参数参考
+## 9. 配置参数参考
 
-### 8.1 关键帧管理
+### 9.1 关键帧管理
 
 | YAML 参数 | 默认值 | 说明 |
 |-----------|--------|------|
@@ -486,48 +653,69 @@ executeLoopVerification():
 | `max_keyframes` | 10000 | 最大关键帧数量（滑动窗口） |
 | `keyframe_cloud_voxel_size` | 0.2 m | 关键帧点云降采样分辨率 |
 
-### 8.2 ISC 描述符
+### 9.2 ISC 描述符
 
 | YAML 参数 | 默认值 | 说明 |
 |-----------|--------|------|
 | `isc_ring_num` | 20 | 极坐标环数（MID360 适配） |
 | `isc_sector_num` | 60 | 极坐标扇区数 |
-| `isc_max_range` | 10.0 m | 最大距离 |
+| `isc_max_range` | 15.0 m | 最大距离 |
 | `isc_dist_thresh` | 0.15 | 相似度阈值（越小越严格） |
 | `loop_skip_recent` | 40 | 跳过最近帧数 |
 | `isc_height_weight` | 0.7 | 高度通道权重 |
+| `isc_min_valid_col_percent` | 30 | 有效列最低占比（%） |
 | `isc_accumulate_frames` | 5 | 多帧累积帧数 |
 | `isc_candidate_top_k` | 10 | 粗筛 Top-K 候选数 |
+| `isc_coarse_thresh_ratio` | 2.0 | 粗筛宽松阈值倍率 |
+| `isc_num_threads` | 4 | OpenMP 并行线程数 |
 
-### 8.3 GICP 几何验证
+### 9.3 GICP 几何验证
 
 | YAML 参数 | 默认值 | 说明 |
 |-----------|--------|------|
-| `loop_gicp_min_inliers` | 900 | 最小内点数 |
+| `loop_gicp_min_inliers` | 500 | 最小内点数 |
+| `loop_gicp_min_registration_points` | 300 | 尝试配准的最低有效点数（与 min_inliers 解耦） |
 | `loop_gicp_fitness_thresh` | 0.15 | fitness score 阈值 |
-| `loop_gicp_max_corr_dist` | 0.1 m | 最大对应点距离 |
+| `loop_gicp_max_corr_dist` | 0.3 m | 最大对应点距离 |
+| `loop_gicp_min_overlap_ratio` | 0.4 | 最小重叠率阈值（inliers / 降采样后 source 点数） |
+| `loop_gicp_max_iterations` | 30 | 最大迭代次数 |
+| `loop_gicp_num_threads` | 4 | 线程数 |
 | `loop_gicp_ds_resolution` | 0.2 m | 预处理降采样分辨率 |
+| `loop_gicp_dense_enable` | true | Sparse-to-Dense 模式开关 |
+| `loop_gicp_dense_nearby_frames` | 4 | Dense 模式候选帧前后各取的邻近帧数 |
 
-### 8.4 位姿图优化与安全阀
+### 9.4 GICP 后检查
 
 | YAML 参数 | 默认值 | 说明 |
 |-----------|--------|------|
-| `loop_max_correction_dist` | 2.5 m | ISC 回环修正量上限 |
-| `loop_candidate_max_dist` | 5.0 m | 候选帧空间距离阈值 |
+| `consistency_ratio_thresh` | 0.3 | 一致性校验比率阈值（T_trans_norm / spatial_distance） |
+| `min_dist_for_consistency_check` | 1.0 m | 帧间空间距离低于此值时跳过一致性校验 |
+| `loop_max_yaw_deviation` | 40.0° | 配准结果与初始猜测的最大 yaw 偏差 |
+
+### 9.5 位姿图优化与安全检查
+
+| YAML 参数 | 默认值 | 说明 |
+|-----------|--------|------|
+| `loop_max_correction_dist` | 10.0 m | ISC 回环预检查阈值（预估修正量超过此值×1.2 时拒绝添加因子） |
+| `loop_candidate_max_dist` | 15.0 m | 候选帧空间距离阈值 |
 | `loop_cooldown_frames` | 20 | 连续回环冷却帧数 |
 | `boundary_fail_multiplier` | 2.0 | 边界帧补偿失败阈值倍数（推荐 2.0~8.0） |
+| `odom_error_multiplier` | 5.0 | 非边界帧严重异常阈值倍数（error_thresh = keyframe_dist_thresh × 此值，必须 > 1.0） |
+| `max_consecutive_skip` | 2 | 连续跳过计数器触发强制接纳的阈值（达到此次数后强制接纳当前帧，防止雪崩） |
+| `max_skip_frames` | 3 | 跨帧因子跳过帧数硬上限（超过此帧数无条件强制接纳，兜底保护） |
+| `loop_pg_fallback_noise_sigmas` | [0.05, 0.05, 0.05, 0.1, 0.1, 0.1] | 信息矩阵异常时的回退噪声模型 sigma |
 
-### 8.5 邻近轨迹回环 (Proximity)
+### 9.6 邻近轨迹回环 (Proximity)
 
 | YAML 参数 | 默认值 | 说明 |
 |-----------|--------|------|
 | `proximity_loop_enable` | true | 邻近回环开关 |
-| `proximity_search_radius` | 5.0 m | 邻近搜索半径 |
-| `proximity_max_correction_dist` | 10.0 m | 邻近回环修正量上限（比 ISC 宽松） |
+| `proximity_search_radius` | 10.0 m | 邻近搜索半径 |
+| `proximity_max_correction_dist` | 15.0 m | 邻近回环预检查阈值（比 ISC 宽松） |
 
 ---
 
-## 9. 文件依赖关系
+## 10. 文件依赖关系
 
 ```mermaid
 graph LR

@@ -51,8 +51,15 @@ struct LoopClosureConfig {
     // 调试模式：GICP 几何验证完成后跳过位姿图优化和回环边添加
     bool debug = false;
 
-    // 回环位姿修正量上限 (m)，超过此值拒绝应用修正
+    // 回环预检查阈值 (m)，预估修正量超过此值×1.2 时拒绝添加回环因子
     double max_correction_dist = 5.0;
+
+    // GICP 配准结果一致性校验参数
+    double consistency_ratio_thresh = 0.3;        ///< T_trans_norm / spatial_distance 的最小比率阈值
+    double min_dist_for_consistency_check = 1.0;  ///< 帧间空间距离低于此值时跳过一致性校验 (m)
+
+    // GICP 配准结果与初始猜测的旋转一致性检查
+    double max_yaw_deviation = 30.0;  ///< 配准结果 yaw 与初始猜测 yaw 的最大允许偏差 (°)
 
     // 候选帧与当前帧的空间距离阈值 (m)，超过此值拒绝候选
     // 默认值 -1.0 表示使用 max_correction_dist * 2.0
@@ -65,16 +72,25 @@ struct LoopClosureConfig {
     // 邻近轨迹回环检测（Proximity Loop Closure）
     bool proximity_loop_enable = false;       ///< 邻近回环总开关（默认关闭）
     double proximity_search_radius = -1.0;    ///< 邻近搜索半径 (m)，≤0 时回退使用 max_correction_dist
-    /// 邻近回环位姿修正量上限 (m)，≤0 时回退使用 max_correction_dist
-    /// 邻近回环用于修正长程漂移，修正量通常大于 ISC 回环，因此需要独立的更宽松的安全阀
+    /// 邻近回环预检查阈值 (m)，≤0 时回退使用 max_correction_dist
+    /// 邻近回环用于修正长程漂移，修正量通常大于 ISC 回环，因此需要独立的更宽松的预检查阈值
     double proximity_max_correction_dist = -1.0;
-    /// 邻近回环候选帧空间距离阈值 (m)，≤0 时回退使用 proximity_search_radius
-    /// 用于对邻近搜索结果进行二次距离预筛选
-    double proximity_candidate_max_dist = -1.0;
 
     // 边界帧补偿失败阈值倍数（boundary_fail_thresh = keyframe_dist_thresh × boundary_fail_multiplier）
     // 推荐范围 2.0 ~ 8.0，越小越严格；超过阈值的边界帧将被标记为无效帧（is_invalid）
     double boundary_fail_multiplier = 8.0;
+
+    // 非边界帧严重异常阈值倍数（error_thresh = keyframe_dist_thresh × odom_error_multiplier）
+    // 超过此阈值的非边界帧里程计因子将被拒绝，必须 > 1.0（默认 5.0）
+    double odom_error_multiplier = 5.0;
+
+    // 连续跳过计数器触发强制接纳的阈值（默认 3）
+    // 当非边界帧里程计因子连续被拒绝达到此次数时，强制接纳当前帧（使用放松噪声模型）
+    int max_consecutive_skip = 3;
+
+    // 跨帧因子跳过帧数硬上限（默认 5）
+    // 当跨帧因子跳过的中间帧数超过此值时，无条件强制接纳当前帧
+    int max_skip_frames = 5;
 
     // 位姿图优化噪声参数
     PoseGraphConfig pose_graph_config;
@@ -230,7 +246,8 @@ class LoopClosureHandler {
     /// @param init_guess GICP 初始猜测（T_match_query）
     /// @param source 回环候选来源（用于日志区分）
     /// @param isc_score ISC 得分（仅 ISC 来源有效，Proximity 传 -1.0）
-    void executeLoopVerification(size_t match_id, size_t query_id,
+    /// @return true 表示回环验证成功并已应用优化，false 表示验证失败或被安全阀拒绝
+    bool executeLoopVerification(size_t match_id, size_t query_id,
                                  const Eigen::Isometry3d& init_guess,
                                  LoopSource source, double isc_score);
 
@@ -321,6 +338,32 @@ class LoopClosureHandler {
     Eigen::Isometry3d boundary_query_old_pose_ = Eigen::Isometry3d::Identity();
     size_t boundary_query_id_ = 0;
     size_t boundary_frame_counter_ = 0;
+
+    /// @brief 边界帧对齐精确公式所需的旧位姿映射（仅回环线程读写，无需加锁）
+    /// 存储 ISAM2 优化覆盖范围内所有帧在优化前的旧位姿 (id -> old_pose)。
+    /// 用于场景C（prev_kf != query_id）时精确查找 prev_kf 的旧位姿，
+    /// 避免依赖 delta 均匀性假设的近似公式 boundary_delta_.inverse() * prev_kf->pose。
+    /// 生命周期：executeLoopVerification() 中保存 → clearBoundaryInfo() 中清除
+    std::map<size_t, Eigen::Isometry3d> boundary_old_poses_;
+
+    /// @brief 非边界帧里程计因子连续跳过计数器（仅回环线程读写，无需加锁）
+    /// 当连续跳过次数达到 config_.max_consecutive_skip 时，强制接纳当前帧
+    /// 生命周期：非边界帧异常时递增 → 里程计因子成功添加后重置为 0
+    int consecutive_skip_count_ = 0;
+
+    /// @brief 安全阀触发标志（仅回环线程读写，无需加锁）
+    /// 当安全阀触发回滚位姿后设置为 true，下一个关键帧到来时检查此标志
+    /// 若存在丢帧则为该帧添加先验因子（重启帧），否则按正常流程处理
+    bool safety_valve_triggered_ = false;
+
+    /// @brief 安全阀回滚统一辅助方法
+    /// 封装快照恢复 + KeyframeManager 位姿回滚 + 安全阀标记的完整流程，
+    /// 仅在 NaN/Inf 安全阀触发时调用。
+    /// @param old_poses 优化前的旧位姿映射（用于回滚 KeyframeManager 和兜底方案）
+    /// @param reason 回滚原因描述（用于日志记录）
+    /// @return true 表示回滚成功
+    bool rollbackOptimization(const std::map<size_t, Eigen::Isometry3d>& old_poses,
+                              const std::string& reason);
 };
 
 }  // namespace legkilo
