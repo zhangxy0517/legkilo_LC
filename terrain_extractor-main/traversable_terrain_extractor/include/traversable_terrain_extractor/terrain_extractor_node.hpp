@@ -9,6 +9,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
+#include <std_msgs/msg/bool.hpp>
 
 #include "traversable_terrain_extractor/types.hpp"
 #include "traversable_terrain_extractor/preprocessing.hpp"
@@ -21,6 +22,11 @@
 #include "traversable_terrain_extractor/occupancy_grid_projector.hpp"
 #include "traversable_terrain_extractor/srv/save_traversable_map.hpp"
 
+// 新增 pipeline 组件
+#include "traversable_terrain_extractor/frame_accumulator.hpp"
+#include "traversable_terrain_extractor/elevation_map.hpp"
+#include "traversable_terrain_extractor/traversability_analyzer.hpp"
+
 namespace traversable_terrain {
 
 class TerrainExtractorNode : public rclcpp::Node {
@@ -28,9 +34,21 @@ public:
   explicit TerrainExtractorNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
 
 private:
-  // Callbacks
+  // ===== 回调 =====
   void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
+
+  /// 回环修正通知回调：收到后重建高程图
+  void loopClosureCallback(const std_msgs::msg::Bool::SharedPtr msg);
+
+  // 新版实时处理流水线（使用 FrameAccumulator + ElevationMap + TraversabilityAnalyzer）
+  void processNewPipeline(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud,
+                          const Eigen::Vector3f& robot_pos,
+                          double timestamp);
+
+  // 旧版处理流水线（保留兼容）
+  void processLegacyPipeline(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud,
+                             const Eigen::Vector3f& robot_pos);
 
   // Service
   void saveMapCallback(
@@ -61,7 +79,7 @@ private:
   void declareParameters();
   void loadParameters();
 
-  // Pipeline components
+  // ===== 旧版 Pipeline 组件（保留兼容）=====
   std::unique_ptr<Preprocessing> preprocessing_;
   std::unique_ptr<GroundSegmentation> ground_segmentation_;
   std::unique_ptr<NormalEstimator> normal_estimator_;
@@ -70,33 +88,48 @@ private:
   std::unique_ptr<MapAccumulator> map_accumulator_;
   std::unique_ptr<OccupancyGridProjector> occupancy_projector_;
 
-  // Elevation grid (per-frame, rebuilt each callback)
+  // 旧版 Elevation grid (per-frame, rebuilt each callback)
   ElevationGrid elevation_grid_;
+
+  // ===== 新版 Pipeline 组件 =====
+  std::unique_ptr<FrameAccumulator> frame_accumulator_;
+  std::unique_ptr<ElevationMap> elevation_map_;
+  std::unique_ptr<TraversabilityAnalyzer> traversability_analyzer_;
 
   // Thread safety
   mutable std::shared_mutex map_mutex_;
 
   // Robot state
   Eigen::Vector3f robot_position_ = Eigen::Vector3f::Zero();
-  bool odom_received_ = false;  // Guard: don't process until first odom arrives
+  Eigen::Quaternionf robot_orientation_ = Eigen::Quaternionf::Identity();
+  bool odom_received_ = false;
   std::mutex odom_mutex_;
 
   // ROS interfaces
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr loop_closure_sub_;
 
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr traversable_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr classified_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr ground_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr normal_debug_pub_;  // normal_z colored XYZRGB
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr normal_debug_pub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+
+  // 新版可视化话题
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr elevation_map_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr traversability_map_pub_;
 
   rclcpp::Service<traversable_terrain_extractor::srv::SaveTraversableMap>::SharedPtr save_service_;
 
   // Config
   std::string map_frame_id_ = "map";
   std::string default_save_dir_ = "/tmp/traversable_maps";
+  bool use_new_pipeline_ = true;   // 是否使用新版 pipeline
+  bool debug_mode_ = true;         // 调试模式
+  std::string loop_closure_topic_ = "/legkilo/loop_closure_notify";  // 回环修正通知话题
+  float loop_correction_threshold_ = 0.5f;  // 回环修正幅度阈值（m）
 };
 
 }  // namespace traversable_terrain

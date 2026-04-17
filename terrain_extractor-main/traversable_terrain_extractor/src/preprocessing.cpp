@@ -158,9 +158,50 @@ Preprocessing::passthroughFilter(const pcl::PointCloud<pcl::PointXYZI>::Ptr& inp
 pcl::PointCloud<pcl::PointXYZI>::Ptr
 Preprocessing::voxelDownsample(const pcl::PointCloud<pcl::PointXYZI>::Ptr& input) const {
   auto output = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
+  if (!input || input->empty()) return output;
+
+  // 计算点云的空间范围，检查 VoxelGrid 是否会因 int32 索引溢出
+  // PCL VoxelGrid 内部将空间划分为 (range / leaf_size) 个格子，
+  // 三个维度的格子数乘积不能超过 INT32_MAX，否则会溢出崩溃
+  float leaf = params_.voxel_size;
+  {
+    float x_min = std::numeric_limits<float>::max(), x_max = std::numeric_limits<float>::lowest();
+    float y_min = x_min, y_max = x_max;
+    float z_min = x_min, z_max = x_max;
+    for (const auto& pt : *input) {
+      if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+      x_min = std::min(x_min, pt.x); x_max = std::max(x_max, pt.x);
+      y_min = std::min(y_min, pt.y); y_max = std::max(y_max, pt.y);
+      z_min = std::min(z_min, pt.z); z_max = std::max(z_max, pt.z);
+    }
+    // 每个维度的格子数（加1避免边界问题）
+    auto safe_div = [](float range, float lf) -> int64_t {
+      return static_cast<int64_t>(std::floor(range / lf)) + 1;
+    };
+    constexpr int64_t kMaxIndex = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    while (leaf < 100.0f) {
+      int64_t nx = safe_div(x_max - x_min, leaf);
+      int64_t ny = safe_div(y_max - y_min, leaf);
+      int64_t nz = safe_div(z_max - z_min, leaf);
+      // 防止乘法溢出：逐步检查
+      if (nx > 0 && ny > 0 && nz > 0 &&
+          nx <= kMaxIndex / std::max(ny, int64_t(1)) &&
+          (nx * ny) <= kMaxIndex / std::max(nz, int64_t(1))) {
+        break;  // 安全，不会溢出
+      }
+      float old_leaf = leaf;
+      leaf *= 2.0f;
+      RCLCPP_WARN(logger_,
+        "[Preprocessing] VoxelGrid leaf_size %.3fm 会导致索引溢出 "
+        "(范围: x=[%.1f,%.1f] y=[%.1f,%.1f] z=[%.1f,%.1f])，"
+        "自动增大到 %.3fm",
+        old_leaf, x_min, x_max, y_min, y_max, z_min, z_max, leaf);
+    }
+  }
+
   pcl::VoxelGrid<pcl::PointXYZI> voxel;
   voxel.setInputCloud(input);
-  voxel.setLeafSize(params_.voxel_size, params_.voxel_size, params_.voxel_size);
+  voxel.setLeafSize(leaf, leaf, leaf);
   voxel.filter(*output);
   return output;
 }

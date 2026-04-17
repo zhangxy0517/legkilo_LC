@@ -5,7 +5,7 @@ terrain_extractor:
   ros__parameters:
     # ========== General ==========
     map_frame_id: "map"
-    default_save_directory: "/home/joker/nav_ws/src/terrain_extractor/traversable_terrain_extractor/maps"
+    default_save_directory: "/home/zxy/SLAM/legkilo-LC/terrain_extractor/traversable_terrain_extractor/maps"
     input_cloud_topic: "/lio_sam/mapping/cloud_registered"
     input_odom_topic: "/lio_sam/mapping/odometry"
 
@@ -26,22 +26,53 @@ terrain_extractor:
 
     # ========== Ground Segmentation ==========
     ground_segmentation:
-      method: "patchwork"      # "patchwork" or "ransac"
+      method: "patchwork_pp"   # "patchwork_pp"(推荐) / "patchwork"(旧版) / "ransac"
 
-      # RANSAC parameters
+      # RANSAC 参数
       ransac_distance_threshold: 0.15
       ransac_max_iterations: 200
-      ransac_normal_z_min: 0.85   # cos(~32°) — min z-component of plane normal
+      ransac_normal_z_min: 0.85   # cos(~32°) — 平面法向量最小 z 分量
 
-      # Patchwork parameters (tuned for sparse Livox Mid-360 single frames)
-      pw_num_rings: 2             # 4→2: fewer rings = more pts per patch
-      pw_num_sectors: 8           # 16→8: fewer sectors = more pts per patch
-      pw_max_range: 200.0         # Match max_distance
-      pw_min_range: 0.5           # Min range (m)
-      pw_uprightness_thresh: 0.5  # 0.7→0.5: more lenient for sparse data
-      pw_elevation_thresh: 0.5    # Max distance from fitted plane (m)
-      pw_flatness_thresh: 0.1     # 0.02→0.1: relaxed for sparse/noisy patches
-      pw_min_points_per_patch: 3  # 5→3: allow sparser patches
+      # 旧版 Patchwork 参数（保留兼容，仅 method="patchwork" 时使用）
+      pw_num_rings: 2
+      pw_num_sectors: 8
+      pw_max_range: 200.0
+      pw_min_range: 0.5
+      pw_uprightness_thresh: 0.5
+      pw_elevation_thresh: 0.5
+      pw_flatness_thresh: 0.1
+      pw_min_points_per_patch: 3
+
+      # ===== Patchwork++ 参数（推荐，method="patchwork_pp" 时使用）=====
+      pp_verbose: false
+      pp_enable_RNR: true          # 反射噪声去除（Reflected Noise Removal）
+      pp_enable_RVPF: true         # 区域垂直平面拟合（Region-wise Vertical Plane Fitting）
+      pp_enable_TGR: true          # 时间地面恢复（Temporal Ground Revert）
+
+      pp_num_iter: 3               # PCA 地面平面估计迭代次数
+      pp_num_lpr: 20               # 最低点代表（LPR）最大数量
+      pp_num_min_pts: 10           # 每个 patch 最少点数
+      pp_num_zones: 4              # CZM（同心区域模型）区域数
+      pp_num_rings_of_interest: 4  # 需要检查高程和平坦度的环数
+
+      pp_RNR_ver_angle_thr: -15.0  # RNR 垂直角度阈值（度）
+      pp_RNR_intensity_thr: 0.2    # RNR 强度阈值
+
+      pp_sensor_height: 0.3        # 传感器高度（m），Go2 约 0.3m
+      pp_th_seeds: 0.125           # 种子点选择阈值
+      pp_th_dist: 0.125            # 地面厚度阈值
+      pp_th_seeds_v: 0.25          # 垂直结构种子点阈值
+      pp_th_dist_v: 0.1            # 垂直结构厚度阈值
+      pp_max_range: 80.0           # 地面估计最大范围（m）
+      pp_min_range: 0.5            # 地面估计最小范围（m），适配 MID360
+      pp_uprightness_thr: 0.707    # 法向量竖直度阈值（GLE）
+      pp_adaptive_seed_selection_margin: -1.2  # 自适应种子选择边界
+
+      pp_num_sectors_each_zone: [16, 32, 54, 32]  # 每个区域的扇区数
+      pp_num_rings_each_zone: [2, 4, 4, 4]        # 每个区域的环数
+
+      pp_max_flatness_storage: 1000   # A-GLE 平坦度存储上限
+      pp_max_elevation_storage: 1000  # A-GLE 高程存储上限
 
     # ========== Normal Estimation ==========
     normal_estimation:
@@ -108,3 +139,34 @@ terrain_extractor:
       resolution: 0.2             # 2D grid resolution (m)
       range: 100.0                # Half-width of grid (m)
       robot_centric: false        # Center grid on robot position
+
+    # ========== Frame Accumulator（多帧点云累积）==========
+    frame_accumulator:
+      accumulate_frames: 5        # 累积帧数（1 = 单帧模式，适配传统多线 LiDAR）
+      accumulate_voxel_size: 0.05 # 累积后体素降采样尺寸（m）
+
+    # ========== Elevation Map（2.5D 高程图）==========
+    elevation_map:
+      map_size: 20.0              # 地图边长（m），以机器人为中心
+      resolution: 0.1             # 网格分辨率（m）
+      ema_alpha: 0.3              # EMA 平滑系数（0~1，越大越信任新观测）
+      confidence_decay: 0.95      # 置信度衰减因子
+      min_height: -5.0            # 有效高度范围下限（m）
+      max_height: 10.0            # 有效高度范围上限（m）
+      # 后处理
+      fill_hole_iterations: 3     # 空洞填充迭代轮数
+      fill_hole_min_neighbors: 3  # 空洞填充最少有效邻居数（8邻域中）
+      median_filter_kernel: 3     # 中值滤波核大小（奇数）
+      fill_max_height_diff: 0.3   # 填充单元格与邻域高程差阈值 (m)
+
+    # ========== Traversability（可通行性分析）==========
+    traversability:
+      terrain_type: "outdoor"       # 场景类型预设："indoor" / "outdoor"
+      max_slope_deg: 30.0           # 最大可通行坡度（度）
+      max_roughness: 0.05           # 最大可通行粗糙度（m）
+      max_step_height: 0.15         # 最大可通行台阶高度（m）
+      min_points_per_cell: 3        # 最少观测点数（不足标记为 UNKNOWN）
+      stair_min_step: 0.08          # 楼梯最小台阶高度（m）
+      stair_max_step: 0.25          # 楼梯最大台阶高度（m）
+      stair_max_slope_deg: 50.0     # 楼梯最大坡度（度）
+      enable_conditional: true      # 是否启用有条件可通行标记

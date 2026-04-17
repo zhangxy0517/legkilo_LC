@@ -27,6 +27,18 @@ find_package(PCL REQUIRED COMPONENTS
 find_package(Eigen3 REQUIRED)
 find_package(OpenMP REQUIRED)
 
+# ===== Patchwork++ 第三方库 =====
+set(PATCHWORKPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/patchwork-plusplus/cpp/patchworkpp)
+add_library(patchworkpp STATIC
+  ${PATCHWORKPP_DIR}/src/patchworkpp.cpp
+)
+target_include_directories(patchworkpp PUBLIC
+  ${PATCHWORKPP_DIR}/include
+  ${EIGEN3_INCLUDE_DIRS}
+)
+target_link_libraries(patchworkpp Eigen3::Eigen)
+set_target_properties(patchworkpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # Generate service interfaces
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SaveTraversableMap.srv"
@@ -42,6 +54,9 @@ add_library(terrain_modules SHARED
   src/elevation_grid.cpp
   src/map_accumulator.cpp
   src/occupancy_grid_projector.cpp
+  src/frame_accumulator.cpp
+  src/elevation_map.cpp
+  src/traversability_analyzer.cpp
 )
 
 target_include_directories(terrain_modules PUBLIC
@@ -49,9 +64,11 @@ target_include_directories(terrain_modules PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIRS}
+  ${PATCHWORKPP_DIR}/include
 )
 
 target_link_libraries(terrain_modules
+  patchworkpp
   ${PCL_LIBRARIES}
   Eigen3::Eigen
   OpenMP::OpenMP_CXX
@@ -112,7 +129,7 @@ target_link_libraries(terrain_extractor_node "${cpp_typesupport_target}")
 target_link_libraries(terrain_modules "${cpp_typesupport_target}")
 
 # Install
-install(TARGETS terrain_modules terrain_extractor_node
+install(TARGETS patchworkpp terrain_modules terrain_extractor_node
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
