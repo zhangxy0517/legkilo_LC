@@ -4,3 +4,6 @@
 [submodule "unitree_ros2"]
 	path = unitree_ros2
 	url = https://github.com/unitreerobotics/unitree_ros2
+[submodule "terrain_extractor-main/third_party/patchwork-plusplus"]
+	path = terrain_extractor-main/third_party/patchwork-plusplus
+	url = https://github.com/url-kaist/patchwork-plusplus
