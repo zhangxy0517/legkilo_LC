@@ -327,4 +327,4 @@ cp legkilo/config/go2_mid360.yaml legkilo/config/my_config.yaml
 
 ## 许可证
 
-BSD License
+MIT License
