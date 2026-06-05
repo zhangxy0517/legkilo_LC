@@ -1,5 +1,5 @@
 
-# Leg-KILO (Loop Closure)
+# KILO-LC
 
 基于 **ESKF + VoxelMap** 前端里程计和 **ISC + small_gicp + GTSAM** 回环检测后端的四足机器人 SLAM 系统，集成 **Patchwork++ 地形提取**功能。
 
